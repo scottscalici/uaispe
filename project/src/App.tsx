@@ -4,7 +4,7 @@ import {
   ClipboardCheck, Star, ClipboardList, Grid3x3, Trophy, School, Loader2, CloudOff, Cloud, Activity, Plus, Lock, ListTodo, FileSpreadsheet, BarChart3
 } from 'lucide-react';
 import type {
-  ClassData, Unit, ScheduleData, SyllabusData, DailyLogMap, DailyLog, ScoreType,
+  ClassData, Unit, ScheduleData, SyllabusData, SharedDayPlan, DailyLogMap, DailyLog, ScoreType,
   QuarterHistoryMap, AttendanceMap, Player, Team, Match, UnitData, DailyTeamSnapshot,
   WorkoutLibrary, Exercise, Workout, SchoolSettings, Poll
 } from './types';
@@ -643,6 +643,19 @@ export default function App() {
     })));
   };
 
+  // Writes a unit day's shared run-of-show to every class's copy of that unit (matched by the
+  // unit's sport_type link), so a plan written once shows for 3A and 3B alike.
+  const handleUpdateSharedDayPlan = (linkId: string, day: number, plan: SharedDayPlan) => {
+    setClasses(prev => prev.map(c => ({
+      ...c,
+      units: c.units.map(u =>
+        u.unit.sport_type === linkId
+          ? { ...u, syllabus: { ...u.syllabus, unit_plan: (u.syllabus.unit_plan || []).map(p => p.day === day ? { ...p, teacher_plan: plan } : p) } }
+          : u
+      )
+    })));
+  };
+
   const handleHardReset = async () => {
     if (confirm('⚠️ WARNING: This will WIPE the cloud database and restore the default data.ts. Continue?')) {
       setLoading(true);
@@ -891,7 +904,7 @@ export default function App() {
                     {calendarSubTab === 'calendar' ? (
                       <MasterCalendarBuilder key={`cal-${activeClassId}`} calendar={activeClass.masterCalendar || []} classId={activeClassId} workoutLibrary={workoutLibrary} onSave={(cal) => updateClass(c => ({ ...c, masterCalendar: cal }))} />
                     ) : calendarSubTab === 'planner' ? (
-                      <DailyPlanner key={`plan-${activeClassId}`} calendar={activeClass.masterCalendar || []} units={activeClass.units || []} workoutLibrary={workoutLibrary} onUpdateCalendarDay={(dateStr, updates) => updateClass(c => ({ ...c, masterCalendar: (c.masterCalendar || []).map(day => day.fecha === dateStr ? { ...day, ...updates } : day) }))} onAssignWorkout={handleAssignWorkout} />
+                      <DailyPlanner key={`plan-${activeClassId}`} calendar={activeClass.masterCalendar || []} units={activeClass.units || []} workoutLibrary={workoutLibrary} onUpdateCalendarDay={(dateStr, updates) => updateClass(c => ({ ...c, masterCalendar: (c.masterCalendar || []).map(day => day.fecha === dateStr ? { ...day, ...updates } : day) }))} onAssignWorkout={handleAssignWorkout} onUpdateSharedDayPlan={handleUpdateSharedDayPlan} />
                     ) : calendarSubTab === 'workouts' ? (
                       <WorkoutBuilder library={workoutLibrary} onSaveExercise={handleSaveExercise} onDeleteExercise={handleDeleteExercise} onSaveWorkout={handleSaveWorkout} onDeleteWorkout={handleDeleteWorkout} />
                     ) : (

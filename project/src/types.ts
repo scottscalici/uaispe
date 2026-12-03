@@ -25,6 +25,20 @@ export interface LessonPlan {
   linkedSyllabusDay?: number | null; 
   goals?: string;
   timeline: LessonPlanItem[];
+  /** Linked dates normally show the unit day's shared plan (DayPlan.teacher_plan). true = this
+   *  date keeps its own goals/timeline above instead, for a class that runs it differently. */
+  detached?: boolean;
+  /** This class only, this date only: adjustments on top of the shared plan. */
+  classNote?: string;
+  /** This class only: after-class log of how it actually went. */
+  log?: string;
+}
+
+/** Teacher-only run-of-show stored on a unit day, shared by every class whose date links to
+ *  that day (unit syllabi are already kept in sync across classes by their sport_type link). */
+export interface SharedDayPlan {
+  goals?: string;
+  timeline: LessonPlanItem[];
 }
 
 export interface CalendarDay {
@@ -207,6 +221,8 @@ export interface DayPlan {
   discussion?: string;
   activities?: Activity[];
   key_terms?: KeyTerm[]; 
+  /** Teacher-only; never rendered on student pages. */
+  teacher_plan?: SharedDayPlan;
 }
 
 export interface GlobalConnections {
