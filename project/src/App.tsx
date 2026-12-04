@@ -1,17 +1,20 @@
 import { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Shield, Eye, Users, CalendarDays, LogIn, LogOut, BookOpen, LayoutDashboard,
-  ClipboardCheck, Star, ClipboardList, Grid3x3, Trophy, School, Loader2, CloudOff, Cloud, Activity, Plus, Lock, ListTodo, FileSpreadsheet, BarChart3
+  ClipboardCheck, Star, ClipboardList, Grid3x3, Trophy, School, Loader2, CloudOff, Cloud, Activity, Plus, Lock, ListTodo, FileSpreadsheet, BarChart3, GraduationCap
 } from 'lucide-react';
 import type {
-  ClassData, Unit, ScheduleData, SyllabusData, DailyLogMap, DailyLog, ScoreType,
+  ClassData, Unit, ScheduleData, SyllabusData, SharedDayPlan, DailyLogMap, DailyLog, ScoreType,
   QuarterHistoryMap, AttendanceMap, Player, Team, Match, UnitData, DailyTeamSnapshot,
-  WorkoutLibrary, Exercise, Workout, SchoolSettings, Poll
+  WorkoutLibrary, Exercise, Workout, SchoolSettings, Poll, Quarter
 } from './types';
 import { initialClasses } from './data';
 import { seedExercises, seedWorkouts } from './workoutSeedData';
 import { emptyLog } from './grading';
-import { loadAppMeta, ensureInitialData, subscribeToClasses, saveClass, subscribeToWorkoutLibrary, saveWorkoutLibrary, subscribeToSchoolSettings, saveSchoolSettings, subscribeToPolls, savePolls } from './firestore';
+import { migrateUnitActivities, syncDayActivities } from './unitActivities';
+import { loadAppMeta, ensureInitialData, subscribeToClasses, saveClass, subscribeToWorkoutLibrary, saveWorkoutLibrary, subscribeToSchoolSettings, saveSchoolSettings, subscribeToPolls, savePolls, subscribeToQuarters, saveQuarters, checkIsAdmin, subscribeToUncountedTeammateVotes, claimTeammateVote, subscribeToUncountedPollVotes, tallyPollVote } from './firestore';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { auth, googleProvider } from './firebase';
 import TeamManager from './components/TeamManager';
 import ScheduleStandings from './components/ScheduleStandings';
 import UnitSyllabus from './components/UnitSyllabus';
@@ -29,8 +32,9 @@ import WeatherWidget, { WeatherHeaderBadge } from './components/WeatherWidget';
 import VotePage from './components/VotePage';
 import PollVotePage from './components/PollVotePage';
 import PollsManager from './components/PollsManager';
+import GradeExport from './components/GradeExport';
 
-type AdminView = 'teams' | 'schedule' | 'attendance' | 'roster' | 'calendar' | 'builder' | 'leaderboards' | 'polls';
+type AdminView = 'teams' | 'schedule' | 'attendance' | 'roster' | 'calendar' | 'builder' | 'leaderboards' | 'polls' | 'grades';
 type PublicView = 'syllabus' | 'dashboard' | 'leaderboards' | 'workout';
 
 const allPlayerIds = (c: ClassData): string[] => c.roster?.map((p) => p.id) || [];
@@ -50,16 +54,18 @@ let playerIdCounter = 1000;
 const genPlayerId = (classId: string) => `${classId}_IMP_${Date.now()}_${playerIdCounter++}`;
 const genMatchId = () => Date.now() + Math.floor(Math.random() * 100000);
 
-const ADMIN_SESSION_KEY = 'pe_admin_authed';
-
 export default function App() {
   const [route, setRoute] = useState<'student' | 'admin_login' | 'admin' | 'vote' | 'poll'>(() => {
     if (window.location.hash.startsWith('#vote')) return 'vote';
     if (window.location.hash.startsWith('#poll')) return 'poll';
     if (window.location.hash !== '#admin') return 'student';
-    return sessionStorage.getItem(ADMIN_SESSION_KEY) === '1' ? 'admin' : 'admin_login';
+    return 'admin_login';
   });
-  const [pin, setPin] = useState('');
+  // Teacher sign-in (Google). isAdmin: null while checking, then whether this account has a
+  // pe_admins/{uid} document. Firestore's rules enforce the same check on every write.
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [isAdmin, setIsAdmin] = useState<boolean | null>(null);
+  const [authError, setAuthError] = useState('');
   const [previewFromAdmin, setPreviewFromAdmin] = useState(false);
 
   const [adminView, setAdminView] = useState<AdminView>('teams');
@@ -92,6 +98,10 @@ export default function App() {
   const [polls, setPolls] = useState<Poll[]>([]);
   const skipNextPollsSave = useRef(true);
   const pollsSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [quarters, setQuarters] = useState<Quarter[]>([]);
+  const skipNextQuartersSave = useRef(true);
+  const quartersSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const activeClass = classes.find((c) => c.id === activeClassId) || classes[0];
 
@@ -188,24 +198,44 @@ export default function App() {
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, [route]);
 
+  useEffect(() => onAuthStateChanged(auth, async (user) => {
+    setAuthUser(user);
+    setIsAdmin(user ? await checkIsAdmin(user.uid) : false);
+  }), []);
+
+  useEffect(() => {
+    if (isAdmin && route === 'admin_login') setRoute('admin');
+  }, [isAdmin, route]);
+
+  // Admins load the full class documents; everyone else the student-safe public copies.
+  const dataSource: 'private' | 'public' = isAdmin ? 'private' : 'public';
+  const loadedSource = useRef<'private' | 'public' | null>(null);
+
   useEffect(() => {
     let unsubscribe: (() => void) | null = null;
+    let cancelled = false;
+    setFirestoreReady(false);
+    loadedSource.current = null;
     (async () => {
       try {
-        await ensureInitialData();
+        if (dataSource === 'private') await ensureInitialData();
         const meta = await loadAppMeta();
+        if (cancelled) return;
         if (meta.classIds.length > 0 && !meta.classIds.includes(activeClassId)) {
           setActiveClassId(meta.classIds[0]);
         }
         unsubscribe = subscribeToClasses(meta.classIds.length > 0 ? meta.classIds : initialClasses.map((c) => c.id), (remoteClasses) => {
           if (remoteClasses.length > 0) {
             skipNextSave.current = true;
+            loadedSource.current = dataSource;
             
             const migratedClasses = remoteClasses.map(c => {
               let units = c.units || [];
-              if (units.length === 0 && c.unit) {
+              // Very old documents held a single unit's fields at the top level.
+              const legacy = c as ClassData & Partial<Omit<UnitData, 'id'>>;
+              if (units.length === 0 && legacy.unit) {
                 units = [{
-                  id: c.unit.unit_id || `U_legacy_${Date.now()}`, unit: c.unit, schedule: c.schedule, syllabus: c.syllabus, wins: c.wins || {}, teammatePoints: c.teammatePoints || {}
+                  id: legacy.unit.unit_id || `U_legacy_${Date.now()}`, unit: legacy.unit, schedule: legacy.schedule!, syllabus: legacy.syllabus!, wins: legacy.wins || {}, teammatePoints: legacy.teammatePoints || {}
                 }];
               }
 
@@ -226,7 +256,7 @@ export default function App() {
                    return { ...m, id: safeId };
                 });
 
-                return { ...currentUnit, schedule: { ...currentUnit.schedule, matches: fixedMatches } };
+                return { ...currentUnit, syllabus: migrateUnitActivities(currentUnit.syllabus || { display_name: currentUnit.unit.unit_name }), schedule: { ...currentUnit.schedule, matches: fixedMatches } };
               });
 
               let newGradebook = c.gradebook || {};
@@ -243,19 +273,19 @@ export default function App() {
           }
           setLoading(false);
           setFirestoreReady(true);
-        });
+        }, dataSource);
       } catch (err) {
         console.error('Firestore load failed:', err);
         setLoadError(true);
         setLoading(false);
       }
     })();
-    return () => { if (unsubscribe) unsubscribe(); };
-  }, []);
+    return () => { cancelled = true; if (unsubscribe) unsubscribe(); };
+  }, [dataSource]);
 
   useEffect(() => {
     if (skipNextSave.current) { skipNextSave.current = false; return; }
-    if (!firestoreReady) return;
+    if (!firestoreReady || !isAdmin || loadedSource.current !== 'private') return;
     classes.forEach((c) => {
       const prevTimer = saveTimers.current[c.id];
       if (prevTimer) clearTimeout(prevTimer);
@@ -264,7 +294,35 @@ export default function App() {
         try { await saveClass(c); } catch (err) {} finally { setSaving(false); }
       }, 800);
     });
-  }, [classes, firestoreReady]);
+  }, [classes, firestoreReady, isAdmin]);
+
+  // Students' votes only create vote documents; the teacher's app adds them to the totals.
+  useEffect(() => {
+    if (!isAdmin) return;
+    return subscribeToUncountedTeammateVotes((votes) => {
+      votes.forEach(async (v) => {
+        try {
+          if (!(await claimTeammateVote(v.id))) return;
+          setClasses((prev) => prev.map((c) => c.id !== v.classId ? c : {
+            ...c,
+            units: c.units.map((u) => u.id !== v.unitId ? u : {
+              ...u,
+              teammatePoints: { ...u.teammatePoints, [v.votedForId]: (u.teammatePoints?.[v.votedForId] || 0) + 1 },
+            }),
+          }));
+        } catch (err) {
+          console.error('Could not count teammate vote', v.id, err);
+        }
+      });
+    });
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    return subscribeToUncountedPollVotes((voteIds) => {
+      voteIds.forEach((id) => tallyPollVote(id).catch((err) => console.error('Could not count poll vote', id, err)));
+    });
+  }, [isAdmin]);
 
   useEffect(() => {
     const unsubscribe = subscribeToWorkoutLibrary((library) => {
@@ -289,13 +347,31 @@ export default function App() {
 
   useEffect(() => {
     if (skipNextPollsSave.current) { skipNextPollsSave.current = false; return; }
+    if (!isAdmin) return;
     if (pollsSaveTimer.current) clearTimeout(pollsSaveTimer.current);
     pollsSaveTimer.current = setTimeout(async () => {
       try { await savePolls(polls); } catch (err) {}
     }, 800);
-  }, [polls]);
+  }, [polls, isAdmin]);
 
   const handleCreatePoll = (poll: Poll) => setPolls((prev) => [poll, ...prev]);
+
+  useEffect(() => {
+    const unsubscribe = subscribeToQuarters((config) => {
+      skipNextQuartersSave.current = true;
+      setQuarters(config.quarters);
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    if (skipNextQuartersSave.current) { skipNextQuartersSave.current = false; return; }
+    if (!isAdmin) return;
+    if (quartersSaveTimer.current) clearTimeout(quartersSaveTimer.current);
+    quartersSaveTimer.current = setTimeout(async () => {
+      try { await saveQuarters({ quarters }); } catch (err) {}
+    }, 800);
+  }, [quarters, isAdmin]);
 
   const handleSaveSchoolSettings = (settings: SchoolSettings) => {
     setSchoolSettings(settings);
@@ -304,11 +380,12 @@ export default function App() {
 
   useEffect(() => {
     if (skipNextWorkoutSave.current) { skipNextWorkoutSave.current = false; return; }
+    if (!isAdmin) return;
     if (workoutSaveTimer.current) clearTimeout(workoutSaveTimer.current);
     workoutSaveTimer.current = setTimeout(async () => {
       try { await saveWorkoutLibrary(workoutLibrary); } catch (err) {}
     }, 800);
-  }, [workoutLibrary]);
+  }, [workoutLibrary, isAdmin]);
 
   const handleSaveExercise = (exercise: Exercise) => setWorkoutLibrary((prev) => {
     const idx = prev.exercises.findIndex((e) => e.id === exercise.id);
@@ -386,28 +463,52 @@ export default function App() {
     unit: { ...u.unit, archivedTeamSetIds: (u.unit.archivedTeamSetIds || []).filter(id => id !== groupId) }
   }));
 
-  const handleRenameTeam = (teamId: number, newName: string) => updateActiveUnit((u) => ({ ...u, unit: { ...u.unit, baseTeams: u.unit.baseTeams.map((t) => t.id === teamId ? { ...t, name: newName } : t) } }));
-  const handleSwap = (p1Id: string, t1Id: number, p2Id: string, t2Id: number) => updateActiveUnit((u) => {
-    const teams = u.unit.baseTeams.map((t) => ({ ...t, players: [...t.players] }));
-    const t1 = teams.find((t) => t.id === t1Id); const t2 = teams.find((t) => t.id === t2Id);
-    if (!t1 || !t2) return u;
-    const i1 = t1.players.findIndex((p) => p.id === p1Id); const i2 = t2.players.findIndex((p) => p.id === p2Id);
-    if (i1 === -1 || i2 === -1) return u;
-    const tmp = t1.players[i1]; t1.players[i1] = t2.players[i2]; t2.players[i2] = tmp;
-    return { ...u, unit: { ...u.unit, baseTeams: teams } };
+  // Every master-team edit (rename, swap, move, add) targets whichever set it's actually for -
+  // the default base teams, or a specific named team set - instead of always silently falling
+  // back to base teams regardless of which one is open in the editor.
+  const updateTeamSetTeams = (teamSetId: string, updater: (teams: Team[]) => Team[]) => updateActiveUnit((u) => {
+    if (!teamSetId || teamSetId === 'base') {
+      return { ...u, unit: { ...u.unit, baseTeams: updater(u.unit.baseTeams) } };
+    }
+    const teamSets = (u.unit.teamSets || []).map((ts) => ts.id === teamSetId ? { ...ts, teams: updater(ts.teams) } : ts);
+    return { ...u, unit: { ...u.unit, teamSets } };
   });
-  const handleMovePlayer = (playerId: string, _fromTeamId: number, toTeamId: number) => updateActiveUnit((u) => {
-    let movedPlayer: Player | null = null;
-    const teams = u.unit.baseTeams.map((t) => {
-      const idx = t.players.findIndex((p) => p.id === playerId);
-      if (idx !== -1) { movedPlayer = t.players[idx]; return { ...t, players: t.players.filter((p) => p.id !== playerId) }; }
-      return t;
+
+  const handleRenameTeam = (teamId: number, newName: string, teamSetId: string = 'base') =>
+    updateTeamSetTeams(teamSetId, (teams) => teams.map((t) => t.id === teamId ? { ...t, name: newName } : t));
+
+  const handleSwap = (p1Id: string, t1Id: number, p2Id: string, t2Id: number, teamSetId: string = 'base') =>
+    updateTeamSetTeams(teamSetId, (teams) => {
+      const next = teams.map((t) => ({ ...t, players: [...t.players] }));
+      const t1 = next.find((t) => t.id === t1Id); const t2 = next.find((t) => t.id === t2Id);
+      if (!t1 || !t2) return teams;
+      const i1 = t1.players.findIndex((p) => p.id === p1Id); const i2 = t2.players.findIndex((p) => p.id === p2Id);
+      if (i1 === -1 || i2 === -1) return teams;
+      const tmp = t1.players[i1]; t1.players[i1] = t2.players[i2]; t2.players[i2] = tmp;
+      return next;
     });
-    if (!movedPlayer) return u;
-    const target = teams.find((t) => t.id === toTeamId);
-    if (target) target.players = [...target.players, movedPlayer];
-    return { ...u, unit: { ...u.unit, baseTeams: teams } };
-  });
+
+  const handleMovePlayer = (playerId: string, _fromTeamId: number, toTeamId: number, teamSetId: string = 'base') =>
+    updateTeamSetTeams(teamSetId, (teams) => {
+      let movedPlayer: Player | null = null;
+      const next = teams.map((t) => {
+        const idx = t.players.findIndex((p) => p.id === playerId);
+        if (idx !== -1) { movedPlayer = t.players[idx]; return { ...t, players: t.players.filter((p) => p.id !== playerId) }; }
+        return t;
+      });
+      // Not currently on any team (e.g. a bench player, back from injury) - add them fresh instead of no-op'ing.
+      if (!movedPlayer) movedPlayer = roster.find((p) => p.id === playerId) || null;
+      if (!movedPlayer) return teams;
+      const target = next.find((t) => t.id === toTeamId);
+      if (target) target.players = [...target.players, movedPlayer];
+      return next;
+    });
+
+  const handleAddTeam = (teamSetId: string = 'base') =>
+    updateTeamSetTeams(teamSetId, (teams) => {
+      const nextId = teams.length > 0 ? Math.max(...teams.map((t) => t.id)) + 1 : 1;
+      return [...teams, { id: nextId, name: `Team ${nextId}`, league: 'Standard', players: [] }];
+    });
 
   // GAME DAY / DAILY TEAMS HANDLERS
   const handleInitDailyTeams = (dateStr: string, sourceId: string) => updateClass(c => {
@@ -467,6 +568,8 @@ export default function App() {
       if (idx !== -1) { movedPlayer = t.players[idx]; return { ...t, players: t.players.filter((p) => p.id !== playerId) }; }
       return t;
     });
+    // Not currently on any team today (e.g. a bench player, back from injury) - add them fresh instead of no-op'ing.
+    if (!movedPlayer) movedPlayer = c.roster.find((p) => p.id === playerId) || null;
     if (!movedPlayer) return c;
     const target = teams.find((t) => t.id === toTeamId);
     if (target) target.players = [...target.players, movedPlayer];
@@ -532,21 +635,26 @@ export default function App() {
     }
   }));
 
-  // A solo event is "completed" exactly when at least one winner has been picked - no
-  // separate complete/reopen toggle needed, same spirit as a standard match completing
-  // once both scores are entered.
-  const handleToggleSoloWinner = (matchId: number, playerId: string) => updateActiveUnit((u) => ({
-    ...u,
-    schedule: {
-      ...u.schedule,
-      matches: u.schedule.matches.map((m) => {
-        if (m.id !== matchId) return m;
-        const current = m.winner_player_ids || [];
-        const nextIds = current.includes(playerId) ? current.filter((id) => id !== playerId) : [...current, playerId];
-        return { ...m, winner_player_ids: nextIds, completed: nextIds.length > 0 };
-      })
-    }
-  }));
+  // A solo event is "completed" exactly when at least one player has at least one win counted -
+  // no separate complete/reopen toggle needed, same spirit as a standard match completing once
+  // both scores are entered. Counts (not a one-time toggle) so one event can represent several
+  // repeated rounds, e.g. Sally wins round 1 and 3, Luke wins round 2.
+  const awardSoloWinDelta = (matchId: number, playerId: string, delta: 1 | -1) => updateActiveUnit((u) => {
+    const match = u.schedule.matches.find(m => m.id === matchId);
+    if (!match) return u;
+    if (delta === -1 && (match.winnerCounts?.[playerId] || 0) <= 0) return u;
+
+    const matches = u.schedule.matches.map((m) => {
+      if (m.id !== matchId) return m;
+      const nextCounts = { ...(m.winnerCounts || {}) };
+      nextCounts[playerId] = Math.max(0, (nextCounts[playerId] || 0) + delta);
+      const completed = Object.values(nextCounts).some((c) => c > 0);
+      return { ...m, winnerCounts: nextCounts, completed };
+    });
+    return { ...u, schedule: { ...u.schedule, matches } };
+  });
+  const handleAwardSoloWin = (matchId: number, playerId: string) => awardSoloWinDelta(matchId, playerId, 1);
+  const handleUnawardSoloWin = (matchId: number, playerId: string) => awardSoloWinDelta(matchId, playerId, -1);
 
   const handleUpdateGradebookLog = (dateStr: string, playerId: string, log: DailyLog) => updateClass((c) => {
     const nextGradebook = { ...(c.gradebook || {}) };
@@ -575,6 +683,18 @@ export default function App() {
   const handleClearAllGradebook = (dateStr: string) => updateClass((c) => {
     const nextGradebook = { ...(c.gradebook || {}) };
     nextGradebook[dateStr] = {};
+    return { ...c, gradebook: nextGradebook };
+  });
+
+  // Quick fill for missing gradebook days before an export - every (date, player) pair gets
+  // full credit in one batched update, rather than one write per slot.
+  const handleFillGradebookGaps = (fills: { date: string; playerId: string }[]) => updateClass((c) => {
+    const nextGradebook = { ...(c.gradebook || {}) };
+    fills.forEach(({ date, playerId }) => {
+      const dateLogs = { ...(nextGradebook[date] || {}) };
+      if (!dateLogs[playerId]) dateLogs[playerId] = emptyLog('present');
+      nextGradebook[date] = dateLogs;
+    });
     return { ...c, gradebook: nextGradebook };
   });
 
@@ -632,45 +752,72 @@ export default function App() {
   const handleUpdateSyllabus = (s: SyllabusData) => {
     const targetLinkID = activeUnitData?.unit.sport_type;
     if (!targetLinkID) return;
+    const synced = syncDayActivities(s);
     
     setClasses(prev => prev.map(c => ({
       ...c,
       units: c.units.map(u => 
         u.unit.sport_type === targetLinkID 
-          ? { ...u, syllabus: s } 
+          ? { ...u, syllabus: synced } 
           : u
       )
     })));
   };
 
-  const handleHardReset = async () => {
-    if (confirm('⚠️ WARNING: This will WIPE the cloud database and restore the default data.ts. Continue?')) {
-      setLoading(true);
-      try {
-        for (const c of initialClasses) {
-          await saveClass(c);
-        }
-        window.location.reload();
-      } catch (e) {
-        alert('Error resetting database. See console.');
-        setLoading(false);
-      }
+  // Updates one unit's syllabus (matched by its sport_type link, so every class's copy) from
+  // outside the unit editor - used by the Daily Planner to add activities to the unit's list
+  // and pick them for a day.
+  const handleUpdateUnitSyllabus = (linkId: string, updater: (s: SyllabusData) => SyllabusData) => {
+    setClasses(prev => prev.map(c => ({
+      ...c,
+      units: c.units.map(u => u.unit.sport_type === linkId ? { ...u, syllabus: syncDayActivities(updater(u.syllabus)) } : u),
+    })));
+  };
+
+  // Writes a unit day's shared run-of-show to every class's copy of that unit (matched by the
+  // unit's sport_type link), so a plan written once shows for 3A and 3B alike.
+  const handleUpdateSharedDayPlan = (linkId: string, day: number, plan: SharedDayPlan) => {
+    setClasses(prev => prev.map(c => ({
+      ...c,
+      units: c.units.map(u =>
+        u.unit.sport_type === linkId
+          ? { ...u, syllabus: { ...u.syllabus, unit_plan: (u.syllabus.unit_plan || []).map(p => p.day === day ? { ...p, teacher_plan: plan } : p) } }
+          : u
+      )
+    })));
+  };
+
+  const handleAdminLogin = async () => {
+    setAuthError('');
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      console.error('Sign-in failed:', err);
+      setAuthError('Sign-in did not finish. Please try again.');
     }
   };
 
-  const handleAdminLogin = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (pin === '1234') {
-      sessionStorage.setItem(ADMIN_SESSION_KEY, '1');
-      setRoute('admin');
-    } else alert('Incorrect PIN');
+  const handleAdminLogout = async () => {
+    setPreviewFromAdmin(false);
+    if (window.location.hash === '#admin') history.replaceState(null, '', window.location.pathname);
+    setRoute('student');
+    await signOut(auth);
   };
 
-  const handleAdminLogout = () => {
-    sessionStorage.removeItem(ADMIN_SESSION_KEY);
-    setPin('');
-    setPreviewFromAdmin(false);
-    setRoute('admin_login');
+  // Sign-in from the student portal's small "Teacher" link: admins go straight to the admin
+  // view; any other account (say a student who clicked it) is signed right back out.
+  const handleTeacherSignIn = async () => {
+    try {
+      const { user } = await signInWithPopup(auth, googleProvider);
+      if (await checkIsAdmin(user.uid)) {
+        setRoute('admin');
+      } else {
+        await signOut(auth);
+        alert("That account isn't set up as a teacher account for this site.");
+      }
+    } catch (err) {
+      console.error('Sign-in failed:', err);
+    }
   };
 
   const handleExitPreview = () => {
@@ -689,14 +836,24 @@ export default function App() {
   if (route === 'admin_login') {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-slate-100 p-4">
-        <form onSubmit={handleAdminLogin} className="bg-white p-8 rounded-xl shadow-xl border border-slate-200 w-full max-w-sm text-center">
+        <div className="bg-white p-8 rounded-xl shadow-xl border border-slate-200 w-full max-w-sm text-center">
           <Shield className="w-12 h-12 text-blue-600 mx-auto mb-4" />
           <h2 className="text-xl font-bold mb-6 text-slate-800">Admin Command Center</h2>
-          <input type="password" placeholder="Enter PIN" value={pin} onChange={e => setPin(e.target.value)} className="w-full border border-slate-300 rounded-lg p-3 text-center text-xl tracking-widest outline-none focus:border-blue-500 mb-4" autoFocus />
-          <button type="submit" className="w-full bg-blue-600 text-white font-bold py-3 rounded-lg hover:bg-blue-700 flex items-center justify-center gap-2">
-            <Lock className="w-4 h-4" /> Unlock
-          </button>
-        </form>
+          {isAdmin === null ? (
+            <p className="text-sm text-slate-500 flex items-center justify-center gap-2"><Loader2 className="w-4 h-4 animate-spin" /> Checking sign-in...</p>
+          ) : authUser && !isAdmin ? (
+            <div className="space-y-4 text-sm text-slate-600">
+              <p><strong>{authUser.email}</strong> is signed in but isn't an admin for this site.</p>
+              <p className="text-xs text-slate-400 break-all">Account ID: {authUser.uid}</p>
+              <button onClick={() => signOut(auth)} className="w-full border border-slate-300 font-bold py-2.5 rounded-lg hover:bg-slate-50">Sign out</button>
+            </div>
+          ) : (
+            <button onClick={handleAdminLogin} className="w-full bg-blue-600 text-white font-bold py-3 rounded-lg hover:bg-blue-700 flex items-center justify-center gap-2">
+              <Lock className="w-4 h-4" /> Sign in with Google
+            </button>
+          )}
+          {authError && <p className="mt-4 text-sm text-red-600">{authError}</p>}
+        </div>
       </div>
     );
   }
@@ -750,6 +907,7 @@ export default function App() {
               <NavButton active={adminView === 'calendar'} onClick={() => setAdminView('calendar')} icon={<CalendarDays className="h-4 w-4" />}>Calendar</NavButton>
               <NavButton active={adminView === 'leaderboards'} onClick={() => setAdminView('leaderboards')} icon={<Star className="h-4 w-4" />}>Leaderboards</NavButton>
               <NavButton active={adminView === 'polls'} onClick={() => setAdminView('polls')} icon={<BarChart3 className="h-4 w-4" />}>Polls</NavButton>
+              <NavButton active={adminView === 'grades'} onClick={() => setAdminView('grades')} icon={<GraduationCap className="h-4 w-4" />}>Grades</NavButton>
             </nav>
           ) : (
             <nav className="flex flex-wrap items-center gap-2">
@@ -759,6 +917,16 @@ export default function App() {
               {previewFromAdmin && (
                 <button onClick={handleExitPreview} className="flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-sm font-bold text-amber-950 shadow-sm hover:bg-amber-300 transition">
                   <LogOut className="h-4 w-4" /> Exit Preview → Back to Admin
+                </button>
+              )}
+              {!previewFromAdmin && isAdmin && (
+                <button onClick={() => setRoute('admin')} className="flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-sm font-bold text-amber-950 shadow-sm hover:bg-amber-300 transition">
+                  <Shield className="h-4 w-4" /> Admin
+                </button>
+              )}
+              {!authUser && isAdmin === false && (
+                <button onClick={handleTeacherSignIn} title="Teacher sign-in" className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-semibold text-white/40 hover:bg-white/10 hover:text-white/80 transition">
+                  <LogIn className="h-3.5 w-3.5" /> Teacher
                 </button>
               )}
             </nav>
@@ -772,6 +940,11 @@ export default function App() {
               />
             )}
             {route === 'admin' && <SaveStatusIndicator saving={saving} firestoreReady={firestoreReady} loadError={loadError} />}
+            {route === 'admin' && (
+              <button onClick={() => { setPreviewFromAdmin(false); if (window.location.hash === '#admin') history.replaceState(null, '', window.location.pathname); setRoute('student'); }} title="Go to the student portal (you stay signed in)" className="flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-sm font-bold text-white hover:bg-blue-500 transition">
+                <Eye className="h-4 w-4" /> Student View
+              </button>
+            )}
             {route === 'admin' && (
               <button onClick={handleAdminLogout} title="Log out of admin" className="flex items-center gap-1.5 rounded-lg bg-slate-800 px-3 py-1.5 text-sm font-bold text-slate-300 hover:bg-slate-700 hover:text-white transition">
                 <LogOut className="h-4 w-4" /> Log Out
@@ -793,9 +966,10 @@ export default function App() {
           {route === 'admin' ? (
             <>
               {adminView === 'teams' ? (
-                <TeamManager 
-                  key={`teams-${unit.unit_id}-${attendanceDate}`} 
+                <TeamManager
+                  key={`teams-${unit.unit_id}-${attendanceDate}`}
                   unit={unit}
+                  roster={roster}
                   isAdmin={true}
                   dateStr={attendanceDate}
                   classId={activeClassId}
@@ -806,13 +980,14 @@ export default function App() {
                   onSwapDaily={(p1, t1, p2, t2) => handleDailySwap(attendanceDate, p1, t1, p2, t2)}
                   onMoveDaily={(p, f, t) => handleDailyMove(attendanceDate, p, f, t)}
                   onRenameDaily={(t, name) => handleDailyRename(attendanceDate, t, name)}
-                  onSwapMaster={handleSwap} 
-                  onMoveMaster={handleMovePlayer} 
-                  onRenameMaster={handleRenameTeam} 
-                  onPreviewStudentView={() => { setPreviewFromAdmin(true); setRoute('student'); setPublicView('dashboard'); }} 
+                  onSwapMaster={handleSwap}
+                  onMoveMaster={handleMovePlayer}
+                  onRenameMaster={handleRenameTeam}
+                  onAddMasterTeam={handleAddTeam}
+                  onPreviewStudentView={() => { setPreviewFromAdmin(true); setRoute('student'); setPublicView('dashboard'); }}
                 />
               )
-              : adminView === 'schedule' ? <ScheduleStandings key={`sched-${unit.unit_id}`} unit={unit} schedule={schedule} roster={roster} isAdmin={true} onUpdateScore={handleUpdateScore} onAwardTeamWin={handleAwardTeamWin} onUnawardTeamWin={handleUnawardTeamWin} onToggleMatchComplete={handleToggleMatchComplete} onToggleSoloWinner={handleToggleSoloWinner} onArchiveGroup={handleArchiveTeamSet} onUnarchiveGroup={handleUnarchiveTeamSet} />
+              : adminView === 'schedule' ? <ScheduleStandings key={`sched-${unit.unit_id}`} unit={unit} schedule={schedule} roster={roster} isAdmin={true} onUpdateScore={handleUpdateScore} onAwardTeamWin={handleAwardTeamWin} onUnawardTeamWin={handleUnawardTeamWin} onToggleMatchComplete={handleToggleMatchComplete} onAwardSoloWin={handleAwardSoloWin} onUnawardSoloWin={handleUnawardSoloWin} onArchiveGroup={handleArchiveTeamSet} onUnarchiveGroup={handleUnarchiveTeamSet} />
               : adminView === 'attendance' ? (
                   <div className="space-y-4">
                     <div className="flex gap-2">
@@ -891,7 +1066,7 @@ export default function App() {
                     {calendarSubTab === 'calendar' ? (
                       <MasterCalendarBuilder key={`cal-${activeClassId}`} calendar={activeClass.masterCalendar || []} classId={activeClassId} workoutLibrary={workoutLibrary} onSave={(cal) => updateClass(c => ({ ...c, masterCalendar: cal }))} />
                     ) : calendarSubTab === 'planner' ? (
-                      <DailyPlanner key={`plan-${activeClassId}`} calendar={activeClass.masterCalendar || []} units={activeClass.units || []} workoutLibrary={workoutLibrary} onUpdateCalendarDay={(dateStr, updates) => updateClass(c => ({ ...c, masterCalendar: (c.masterCalendar || []).map(day => day.fecha === dateStr ? { ...day, ...updates } : day) }))} onAssignWorkout={handleAssignWorkout} />
+                      <DailyPlanner key={`plan-${activeClassId}`} calendar={activeClass.masterCalendar || []} units={activeClass.units || []} classId={activeClassId} workoutLibrary={workoutLibrary} onUpdateCalendarDay={(dateStr, updates) => updateClass(c => ({ ...c, masterCalendar: (c.masterCalendar || []).map(day => day.fecha === dateStr ? { ...day, ...updates } : day) }))} onAssignWorkout={handleAssignWorkout} onUpdateSharedDayPlan={handleUpdateSharedDayPlan} onUpdateUnitSyllabus={handleUpdateUnitSyllabus} />
                     ) : calendarSubTab === 'workouts' ? (
                       <WorkoutBuilder library={workoutLibrary} onSaveExercise={handleSaveExercise} onDeleteExercise={handleDeleteExercise} onSaveWorkout={handleSaveWorkout} onDeleteWorkout={handleDeleteWorkout} />
                     ) : (
@@ -910,19 +1085,9 @@ export default function App() {
                 />
               )
               : adminView === 'polls' ? <PollsManager polls={polls} onCreatePoll={handleCreatePoll} />
+              : adminView === 'grades' ? <GradeExport quarters={quarters} onSaveQuarters={setQuarters} roster={roster} gradebook={gradebook} classId={activeClassId} masterCalendar={activeClass.masterCalendar || []} onFillGaps={handleFillGradebookGaps} />
               : <UnitScheduleBuilder key={`builder-${unit.unit_id}`} unitName={unit.unit_name} onUpdateUnitName={handleUpdateUnitName} syllabus={syllabus} schedule={schedule} teamNames={teamNames} teamSets={unit.teamSets} calendar={activeClass.masterCalendar || []} roster={roster} unit={unit} allUnits={activeClass.units} dailyTeams={activeClass.dailyTeams || {}} onUpdateSyllabus={handleUpdateSyllabus} onAddMatch={handleAddMatch} onUpdateMatch={handleUpdateMatch} onDeleteMatch={handleDeleteMatch} onGenerateTeams={handleGenerateTeams} onMovePlayer={handleMovePlayer} onDeleteTeamSet={handleDeleteTeamSet} onSetParentSportType={handleSetParentSportType} />}
 
-              {adminView === 'builder' && (
-                <div className="mt-16 border-t border-red-200 pt-8 pb-8">
-                  <div className="mx-auto max-w-xl rounded-xl border border-red-200 bg-red-50 p-6 text-center shadow-sm">
-                    <h3 className="mb-2 text-lg font-bold text-red-800">Danger Zone</h3>
-                    <p className="mb-5 text-sm text-red-600">This will permanently wipe all cloud data and restore the default database state. This action cannot be undone.</p>
-                    <button onClick={handleHardReset} className="text-sm font-bold text-white hover:bg-red-700 bg-red-600 px-6 py-2.5 rounded-lg transition shadow-md">
-                      ⚠️ Factory Reset Database
-                    </button>
-                  </div>
-                </div>
-              )}
             </>
        ) : publicView === 'workout' ? (
               <WorkoutPlayer
@@ -932,9 +1097,9 @@ export default function App() {
                 classId={activeClassId}
                 workoutLibrary={workoutLibrary}
                 onNavigateToUnit={(unitId) => {
-                  setStudentUnitId(unitId); 
+                  setStudentUnitId(unitId);
                   setPublicView('dashboard');
-                }} 
+                }}
               />
           ) : publicView === 'syllabus' ? <UnitSyllabus key={`syl-${unit.unit_id}`} syllabus={syllabus} unitName={unit.unit_name} />
             : <PublicDashboard key={`pub-${unit.unit_id}`} unit={unit} schedule={schedule} />

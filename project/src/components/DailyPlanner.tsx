@@ -1,13 +1,17 @@
 import { useState, useMemo, useEffect } from 'react';
-import { CalendarDays, Clock, ListTodo, Target, Plus, Trash2, Link as LinkIcon, ArrowUp, ArrowDown, Printer, MapPin, Users, Dumbbell } from 'lucide-react';
-import type { CalendarDay, UnitData, LessonPlanItem, LessonPlan, WorkoutLibrary } from '../types';
+import { CalendarDays, Clock, ListTodo, Target, Plus, Trash2, Link as LinkIcon, ArrowUp, ArrowDown, Printer, MapPin, Users, Dumbbell, Share2, NotebookPen, StickyNote } from 'lucide-react';
+import type { CalendarDay, UnitData, LessonPlanItem, LessonPlan, WorkoutLibrary, SharedDayPlan, SyllabusData } from '../types';
+import { newActivityId, setDayActivity } from '../unitActivities';
 
 interface Props {
   calendar: CalendarDay[];
   units: UnitData[];
+  classId: string;
   workoutLibrary: WorkoutLibrary;
   onUpdateCalendarDay: (dateStr: string, updates: Partial<CalendarDay>) => void;
   onAssignWorkout: (dateStr: string, workoutId: string | null) => void;
+  onUpdateSharedDayPlan: (linkId: string, day: number, plan: SharedDayPlan) => void;
+  onUpdateUnitSyllabus: (linkId: string, updater: (s: SyllabusData) => SyllabusData) => void;
 }
 
 const DEFAULT_TIMELINE: LessonPlanItem[] = [
@@ -18,8 +22,14 @@ const DEFAULT_TIMELINE: LessonPlanItem[] = [
   { id: '5', time: '11:50', activity: 'Cool Down & Check Out', details: 'Check posted teams for tomorrow.' }
 ];
 
-export default function DailyPlanner({ calendar, units, workoutLibrary, onUpdateCalendarDay, onAssignWorkout }: Props) {
-  const schoolDays = useMemo(() => calendar.filter(d => d.status === 'school' || d.status === 'half-day'), [calendar]);
+export default function DailyPlanner({ calendar, units, classId, workoutLibrary, onUpdateCalendarDay, onAssignWorkout, onUpdateSharedDayPlan, onUpdateUnitSyllabus }: Props) {
+  // Each class only ever meets on one cycle (e.g. "3A" is the A-Day section) - locked
+  // permanently off the class itself so planning one cycle's days never mixes in the other's.
+  const cycle = classId.includes('A') ? 'A' : classId.includes('B') ? 'B' : null;
+  const schoolDays = useMemo(
+    () => calendar.filter(d => (d.status === 'school' || d.status === 'half-day') && (!cycle || d.ciclo === cycle)),
+    [calendar, cycle],
+  );
   const [selectedDate, setSelectedDate] = useState<string>('');
 
   useEffect(() => {
@@ -61,28 +71,86 @@ export default function DailyPlanner({ calendar, units, workoutLibrary, onUpdate
     onUpdateCalendarDay(activeDay.fecha, { lessonPlan: { ...lessonPlan, ...patch } });
   };
 
+  // A date linked to a unit day shows that day's shared plan, so every class teaching the day
+  // (3A on its A day, 3B on its B day) sees and edits one plan. Until a day has a shared plan
+  // of its own, the date's existing goals/timeline seed it, so older plans carry over.
+  const isShared = !!(activeUnit && linkedSyllabusData && !lessonPlan.detached);
+  const plan: SharedDayPlan = isShared
+    ? (linkedSyllabusData!.teacher_plan || { goals: lessonPlan.goals, timeline: lessonPlan.timeline })
+    : { goals: lessonPlan.goals, timeline: lessonPlan.timeline };
+
+  const setPlan = (patch: Partial<SharedDayPlan>) => {
+    if (isShared && activeUnit && linkedSyllabusData) {
+      onUpdateSharedDayPlan(activeUnit.unit.sport_type, linkedSyllabusData.day, { ...plan, ...patch });
+    } else {
+      updatePlan(patch);
+    }
+  };
+
+  const detachFromShared = () => updatePlan({ goals: plan.goals, timeline: plan.timeline, detached: true });
+  const reattachToShared = () => updatePlan({ detached: false });
+
   const updateTimelineItem = (index: number, patch: Partial<LessonPlanItem>) => {
-    const newTimeline = [...lessonPlan.timeline];
+    const newTimeline = [...plan.timeline];
     newTimeline[index] = { ...newTimeline[index], ...patch };
-    updatePlan({ timeline: newTimeline });
+    setPlan({ timeline: newTimeline });
   };
 
   const addTimelineItem = () => {
-    const newTimeline = [...lessonPlan.timeline, { id: Date.now().toString(), time: '', activity: '', details: '' }];
-    updatePlan({ timeline: newTimeline });
+    const newTimeline = [...plan.timeline, { id: Date.now().toString(), time: '', activity: '', details: '' }];
+    setPlan({ timeline: newTimeline });
+  };
+
+  // Timeline blocks can link to an activity in the unit's activity list. Linking also puts that
+  // activity on the linked unit day's student page; unlinking the last block that uses it on
+  // this day takes it back off.
+  const library = activeUnit?.syllabus.activity_library || [];
+  const linkedDay = linkedSyllabusData?.day ?? null;
+
+  const updateUnitDayActivity = (activityId: string, picked: boolean, extra?: (s: SyllabusData) => SyllabusData) => {
+    if (!activeUnit) return;
+    onUpdateUnitSyllabus(activeUnit.unit.sport_type, (s) => {
+      const base = extra ? extra(s) : s;
+      return linkedDay != null ? setDayActivity(base, linkedDay, activityId, picked) : base;
+    });
+  };
+
+  const linkBlockToActivity = (index: number, value: string) => {
+    const item = plan.timeline[index];
+    const previousId = item.activityId;
+    if (value === '__new') {
+      if (!activeUnit) return;
+      const id = newActivityId();
+      const name = item.activity.trim() || prompt('Name of the new activity?') || 'New activity';
+      updateUnitDayActivity(id, true, (s) => ({ ...s, activity_library: [...(s.activity_library || []), { id, name, overview: item.details.trim() || undefined }] }));
+      updateTimelineItem(index, { activityId: id, activity: name });
+    } else if (value) {
+      const a = library.find((x) => x.id === value);
+      updateUnitDayActivity(value, true);
+      updateTimelineItem(index, { activityId: value, activity: item.activity.trim() ? item.activity : (a?.name || '') });
+    } else {
+      updateTimelineItem(index, { activityId: undefined });
+    }
+    if (previousId && previousId !== value && !plan.timeline.some((t, i) => i !== index && t.activityId === previousId)) {
+      updateUnitDayActivity(previousId, false);
+    }
   };
 
   const removeTimelineItem = (index: number) => {
-    const newTimeline = lessonPlan.timeline.filter((_, i) => i !== index);
-    updatePlan({ timeline: newTimeline });
+    const removedId = plan.timeline[index]?.activityId;
+    if (removedId && !plan.timeline.some((t, i) => i !== index && t.activityId === removedId)) {
+      updateUnitDayActivity(removedId, false);
+    }
+    const newTimeline = plan.timeline.filter((_, i) => i !== index);
+    setPlan({ timeline: newTimeline });
   };
 
   const moveTimelineItem = (index: number, direction: -1 | 1) => {
     const target = index + direction;
-    if (target < 0 || target >= lessonPlan.timeline.length) return;
-    const newTimeline = [...lessonPlan.timeline];
+    if (target < 0 || target >= plan.timeline.length) return;
+    const newTimeline = [...plan.timeline];
     [newTimeline[index], newTimeline[target]] = [newTimeline[target], newTimeline[index]];
-    updatePlan({ timeline: newTimeline });
+    setPlan({ timeline: newTimeline });
   };
 
   const todaysMatches = useMemo(() => {
@@ -154,10 +222,17 @@ export default function DailyPlanner({ calendar, units, workoutLibrary, onUpdate
         <h1 className="text-2xl font-black text-center mb-1">{activeDay.unitName || assignedWorkoutName || 'Class'} — {activeDay.fecha}</h1>
         {activeDay.activity && <p className="text-center text-sm text-slate-600 mb-4">{activeDay.activity}</p>}
 
-        {lessonPlan.goals && (
+        {plan.goals && (
           <div className="mb-4">
             <h2 className="text-sm font-black uppercase tracking-wider mb-1">Teacher Goals</h2>
-            <p className="text-sm">{lessonPlan.goals}</p>
+            <p className="text-sm">{plan.goals}</p>
+          </div>
+        )}
+
+        {lessonPlan.classNote && (
+          <div className="mb-4">
+            <h2 className="text-sm font-black uppercase tracking-wider mb-1">This Class Only</h2>
+            <p className="text-sm whitespace-pre-wrap">{lessonPlan.classNote}</p>
           </div>
         )}
 
@@ -199,7 +274,7 @@ export default function DailyPlanner({ calendar, units, workoutLibrary, onUpdate
         )}
 
         <h2 className="text-sm font-black uppercase tracking-wider mb-2">Run of Show</h2>
-        {lessonPlan.timeline.map(item => (
+        {plan.timeline.map(item => (
           <div key={item.id} className="plan-block">
             <div className="plan-time">{item.time}</div>
             <div>
@@ -284,11 +359,39 @@ export default function DailyPlanner({ calendar, units, workoutLibrary, onUpdate
               <h3 className="font-bold text-slate-800">Teacher Goals for Today</h3>
             </div>
             <textarea 
-              value={lessonPlan.goals || ''}
-              onChange={e => updatePlan({ goals: e.target.value })}
+              value={plan.goals || ''}
+              onChange={e => setPlan({ goals: e.target.value })}
               placeholder="e.g. Focus on keeping transitions under 30 seconds..."
               className="w-full border border-slate-200 rounded-lg p-3 text-sm outline-none focus:border-emerald-500 min-h-[100px] resize-y"
             />
+            {isShared && <p className="mt-2 text-xs text-slate-400">Shared with every class on Unit Day {linkedSyllabusData!.day}.</p>}
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+            <div className="flex items-center gap-2 mb-3">
+              <StickyNote className="h-5 w-5 text-amber-500" />
+              <h3 className="font-bold text-slate-800">This Class Only</h3>
+            </div>
+            <textarea
+              value={lessonPlan.classNote || ''}
+              onChange={e => updatePlan({ classNote: e.target.value })}
+              placeholder="Adjustments for this class on this date (e.g. start relay 5 min later, Lawson sits out)..."
+              className="w-full border border-slate-200 rounded-lg p-3 text-sm outline-none focus:border-amber-500 min-h-[80px] resize-y"
+            />
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+            <div className="flex items-center gap-2 mb-3">
+              <NotebookPen className="h-5 w-5 text-violet-500" />
+              <h3 className="font-bold text-slate-800">After-Class Log</h3>
+            </div>
+            <textarea
+              value={lessonPlan.log || ''}
+              onChange={e => updatePlan({ log: e.target.value })}
+              placeholder="How it went for this class (e.g. only reached the 2-hit round; relay needed a second ball)..."
+              className="w-full border border-slate-200 rounded-lg p-3 text-sm outline-none focus:border-violet-500 min-h-[80px] resize-y"
+            />
+            <p className="mt-2 text-xs text-slate-400">Private. Saved for this class and date only.</p>
           </div>
         </div>
 
@@ -306,8 +409,28 @@ export default function DailyPlanner({ calendar, units, workoutLibrary, onUpdate
             </button>
           </div>
 
+          {isShared && (
+            <div className="mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-sm">
+              <span className="flex items-center gap-2 text-indigo-900">
+                <Share2 className="h-4 w-4 shrink-0" />
+                Shared plan for <strong>{activeUnit!.unit.unit_name} Day {linkedSyllabusData!.day}</strong>. Edits show for every class teaching this day.
+              </span>
+              <button onClick={detachFromShared} className="shrink-0 rounded-md border border-indigo-300 bg-white px-2 py-1 text-xs font-bold text-indigo-700 hover:bg-indigo-100">
+                Plan this date separately
+              </button>
+            </div>
+          )}
+          {!isShared && lessonPlan.detached && linkedSyllabusData && (
+            <div className="mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm">
+              <span className="text-amber-900">This date has its own plan, separate from the shared Day {linkedSyllabusData.day} plan.</span>
+              <button onClick={reattachToShared} className="shrink-0 rounded-md border border-amber-300 bg-white px-2 py-1 text-xs font-bold text-amber-800 hover:bg-amber-100">
+                Use shared Day {linkedSyllabusData.day} plan
+              </button>
+            </div>
+          )}
+
           <div className="space-y-4">
-            {lessonPlan.timeline.map((item, index) => (
+            {plan.timeline.map((item, index) => (
               <div key={item.id} className="group flex gap-3 p-3 rounded-xl border border-slate-200 hover:border-indigo-300 transition-colors bg-slate-50">
                 <div className="flex shrink-0 flex-col gap-1 pt-1">
                   <button
@@ -320,7 +443,7 @@ export default function DailyPlanner({ calendar, units, workoutLibrary, onUpdate
                   </button>
                   <button
                     onClick={() => moveTimelineItem(index, 1)}
-                    disabled={index === lessonPlan.timeline.length - 1}
+                    disabled={index === plan.timeline.length - 1}
                     title="Move down"
                     className="rounded p-1 text-slate-400 hover:bg-indigo-100 hover:text-indigo-700 disabled:opacity-20 disabled:hover:bg-transparent transition"
                   >
@@ -355,11 +478,40 @@ export default function DailyPlanner({ calendar, units, workoutLibrary, onUpdate
                     placeholder="Specific variations, rules, or teacher notes (e.g. 1st race run, 2nd dribble...)"
                     className="w-full bg-white border border-slate-300 rounded p-2 text-sm text-slate-600 focus:border-indigo-500 outline-none min-h-[60px] resize-y"
                   />
+                  {activeUnit && (() => {
+                    const linked = item.activityId ? library.find((a) => a.id === item.activityId) : undefined;
+                    return (
+                      <div className="space-y-1.5">
+                        <select
+                          value={linked ? linked.id : ''}
+                          onChange={e => linkBlockToActivity(index, e.target.value)}
+                          className="w-full sm:w-auto rounded border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-600"
+                        >
+                          <option value="">No linked activity</option>
+                          {library.map(a => <option key={a.id} value={a.id}>{a.name || 'Untitled activity'}</option>)}
+                          <option value="__new">+ Save this block as a new {activeUnit.unit.unit_name} activity</option>
+                        </select>
+                        {linked && (
+                          <details className="rounded border border-blue-100 bg-blue-50 px-3 py-2 text-xs text-blue-900">
+                            <summary className="cursor-pointer font-bold">
+                              {linked.name}{linkedDay != null ? ` · on Day ${linkedDay}'s student page` : ''}
+                            </summary>
+                            {linked.overview && <p className="mt-1 italic">{linked.overview}</p>}
+                            {linked.setup && <p className="mt-1"><strong>Setup:</strong> {linked.setup}</p>}
+                            {linked.equipment && <p className="mt-1"><strong>Equipment:</strong> {linked.equipment}</p>}
+                            {!!linked.rules?.length && <ul className="mt-1 list-disc pl-4">{linked.rules.map((r, k) => <li key={k}>{r}</li>)}</ul>}
+                            {!!linked.stages?.length && <ol className="mt-1 list-decimal pl-4">{linked.stages.map((r, k) => <li key={k}>{r}</li>)}</ol>}
+                            <p className="mt-1 text-blue-500">Edit it in the unit's Activities list.</p>
+                          </details>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
             ))}
             
-            {lessonPlan.timeline.length === 0 && (
+            {plan.timeline.length === 0 && (
               <div className="text-center p-8 text-slate-400 italic border-2 border-dashed border-slate-200 rounded-xl">
                 No timeline items yet. Click "Add Block" to start planning!
               </div>
