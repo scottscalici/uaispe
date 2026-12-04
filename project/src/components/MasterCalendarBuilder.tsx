@@ -32,7 +32,7 @@ export default function MasterCalendarBuilder({ calendar, classId, workoutLibrar
       const centralCalendar = await fetchCentralCalendar();
       
       if (centralCalendar.length > 0) {
-        const mergedCalendar = centralCalendar.map(centralDay => {
+        const mergedCalendar = centralCalendar.map((centralDay: CalendarDay) => {
           const existingLocalDay = calendar.find(d => d.fecha === centralDay.fecha);
           return {
             ...centralDay,

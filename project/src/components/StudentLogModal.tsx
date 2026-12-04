@@ -1,6 +1,7 @@
 import { useState, useMemo } from 'react';
 import { X, CalendarDays, AlertCircle, MessageSquareWarning, MinusCircle, PlusCircle, RotateCcw } from 'lucide-react';
 import type { Player, CalendarDay, DailyLog } from '../types';
+import { emptyLog } from '../grading';
 
 interface Props {
   player: Player;
@@ -17,7 +18,7 @@ export default function StudentLogModal({ player, log, calendar, onClose, onUpda
   const [reason, setReason] = useState('');
 
   // --- Daily Behavior State ---
-  const currentLog = log || { scoreType: 'present' as const };
+  const currentLog: DailyLog = log || emptyLog();
   const [dailyNotes, setDailyNotes] = useState(currentLog.notes || '');
   const [deductions, setDeductions] = useState(currentLog.deductions || 0);
 

@@ -11,7 +11,9 @@ import type {
 import { initialClasses } from './data';
 import { seedExercises, seedWorkouts } from './workoutSeedData';
 import { emptyLog } from './grading';
-import { loadAppMeta, ensureInitialData, subscribeToClasses, saveClass, subscribeToWorkoutLibrary, saveWorkoutLibrary, subscribeToSchoolSettings, saveSchoolSettings, subscribeToPolls, savePolls } from './firestore';
+import { loadAppMeta, ensureInitialData, subscribeToClasses, saveClass, subscribeToWorkoutLibrary, saveWorkoutLibrary, subscribeToSchoolSettings, saveSchoolSettings, subscribeToPolls, savePolls, checkIsAdmin, subscribeToUncountedTeammateVotes, claimTeammateVote, subscribeToUncountedPollVotes, tallyPollVote } from './firestore';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { auth, googleProvider } from './firebase';
 import TeamManager from './components/TeamManager';
 import ScheduleStandings from './components/ScheduleStandings';
 import UnitSyllabus from './components/UnitSyllabus';
@@ -50,16 +52,18 @@ let playerIdCounter = 1000;
 const genPlayerId = (classId: string) => `${classId}_IMP_${Date.now()}_${playerIdCounter++}`;
 const genMatchId = () => Date.now() + Math.floor(Math.random() * 100000);
 
-const ADMIN_SESSION_KEY = 'pe_admin_authed';
-
 export default function App() {
   const [route, setRoute] = useState<'student' | 'admin_login' | 'admin' | 'vote' | 'poll'>(() => {
     if (window.location.hash.startsWith('#vote')) return 'vote';
     if (window.location.hash.startsWith('#poll')) return 'poll';
     if (window.location.hash !== '#admin') return 'student';
-    return sessionStorage.getItem(ADMIN_SESSION_KEY) === '1' ? 'admin' : 'admin_login';
+    return 'admin_login';
   });
-  const [pin, setPin] = useState('');
+  // Teacher sign-in (Google). isAdmin: null while checking, then whether this account has a
+  // pe_admins/{uid} document. Firestore's rules enforce the same check on every write.
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [isAdmin, setIsAdmin] = useState<boolean | null>(null);
+  const [authError, setAuthError] = useState('');
   const [previewFromAdmin, setPreviewFromAdmin] = useState(false);
 
   const [adminView, setAdminView] = useState<AdminView>('teams');
@@ -188,24 +192,44 @@ export default function App() {
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, [route]);
 
+  useEffect(() => onAuthStateChanged(auth, async (user) => {
+    setAuthUser(user);
+    setIsAdmin(user ? await checkIsAdmin(user.uid) : false);
+  }), []);
+
+  useEffect(() => {
+    if (isAdmin && route === 'admin_login') setRoute('admin');
+  }, [isAdmin, route]);
+
+  // Admins load the full class documents; everyone else the student-safe public copies.
+  const dataSource: 'private' | 'public' = isAdmin ? 'private' : 'public';
+  const loadedSource = useRef<'private' | 'public' | null>(null);
+
   useEffect(() => {
     let unsubscribe: (() => void) | null = null;
+    let cancelled = false;
+    setFirestoreReady(false);
+    loadedSource.current = null;
     (async () => {
       try {
-        await ensureInitialData();
+        if (dataSource === 'private') await ensureInitialData();
         const meta = await loadAppMeta();
+        if (cancelled) return;
         if (meta.classIds.length > 0 && !meta.classIds.includes(activeClassId)) {
           setActiveClassId(meta.classIds[0]);
         }
         unsubscribe = subscribeToClasses(meta.classIds.length > 0 ? meta.classIds : initialClasses.map((c) => c.id), (remoteClasses) => {
           if (remoteClasses.length > 0) {
             skipNextSave.current = true;
+            loadedSource.current = dataSource;
             
             const migratedClasses = remoteClasses.map(c => {
               let units = c.units || [];
-              if (units.length === 0 && c.unit) {
+              // Very old documents held a single unit's fields at the top level.
+              const legacy = c as ClassData & Partial<Omit<UnitData, 'id'>>;
+              if (units.length === 0 && legacy.unit) {
                 units = [{
-                  id: c.unit.unit_id || `U_legacy_${Date.now()}`, unit: c.unit, schedule: c.schedule, syllabus: c.syllabus, wins: c.wins || {}, teammatePoints: c.teammatePoints || {}
+                  id: legacy.unit.unit_id || `U_legacy_${Date.now()}`, unit: legacy.unit, schedule: legacy.schedule!, syllabus: legacy.syllabus!, wins: legacy.wins || {}, teammatePoints: legacy.teammatePoints || {}
                 }];
               }
 
@@ -243,19 +267,19 @@ export default function App() {
           }
           setLoading(false);
           setFirestoreReady(true);
-        });
+        }, dataSource);
       } catch (err) {
         console.error('Firestore load failed:', err);
         setLoadError(true);
         setLoading(false);
       }
     })();
-    return () => { if (unsubscribe) unsubscribe(); };
-  }, []);
+    return () => { cancelled = true; if (unsubscribe) unsubscribe(); };
+  }, [dataSource]);
 
   useEffect(() => {
     if (skipNextSave.current) { skipNextSave.current = false; return; }
-    if (!firestoreReady) return;
+    if (!firestoreReady || !isAdmin || loadedSource.current !== 'private') return;
     classes.forEach((c) => {
       const prevTimer = saveTimers.current[c.id];
       if (prevTimer) clearTimeout(prevTimer);
@@ -264,7 +288,35 @@ export default function App() {
         try { await saveClass(c); } catch (err) {} finally { setSaving(false); }
       }, 800);
     });
-  }, [classes, firestoreReady]);
+  }, [classes, firestoreReady, isAdmin]);
+
+  // Students' votes only create vote documents; the teacher's app adds them to the totals.
+  useEffect(() => {
+    if (!isAdmin) return;
+    return subscribeToUncountedTeammateVotes((votes) => {
+      votes.forEach(async (v) => {
+        try {
+          if (!(await claimTeammateVote(v.id))) return;
+          setClasses((prev) => prev.map((c) => c.id !== v.classId ? c : {
+            ...c,
+            units: c.units.map((u) => u.id !== v.unitId ? u : {
+              ...u,
+              teammatePoints: { ...u.teammatePoints, [v.votedForId]: (u.teammatePoints?.[v.votedForId] || 0) + 1 },
+            }),
+          }));
+        } catch (err) {
+          console.error('Could not count teammate vote', v.id, err);
+        }
+      });
+    });
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    return subscribeToUncountedPollVotes((voteIds) => {
+      voteIds.forEach((id) => tallyPollVote(id).catch((err) => console.error('Could not count poll vote', id, err)));
+    });
+  }, [isAdmin]);
 
   useEffect(() => {
     const unsubscribe = subscribeToWorkoutLibrary((library) => {
@@ -289,11 +341,12 @@ export default function App() {
 
   useEffect(() => {
     if (skipNextPollsSave.current) { skipNextPollsSave.current = false; return; }
+    if (!isAdmin) return;
     if (pollsSaveTimer.current) clearTimeout(pollsSaveTimer.current);
     pollsSaveTimer.current = setTimeout(async () => {
       try { await savePolls(polls); } catch (err) {}
     }, 800);
-  }, [polls]);
+  }, [polls, isAdmin]);
 
   const handleCreatePoll = (poll: Poll) => setPolls((prev) => [poll, ...prev]);
 
@@ -304,11 +357,12 @@ export default function App() {
 
   useEffect(() => {
     if (skipNextWorkoutSave.current) { skipNextWorkoutSave.current = false; return; }
+    if (!isAdmin) return;
     if (workoutSaveTimer.current) clearTimeout(workoutSaveTimer.current);
     workoutSaveTimer.current = setTimeout(async () => {
       try { await saveWorkoutLibrary(workoutLibrary); } catch (err) {}
     }, 800);
-  }, [workoutLibrary]);
+  }, [workoutLibrary, isAdmin]);
 
   const handleSaveExercise = (exercise: Exercise) => setWorkoutLibrary((prev) => {
     const idx = prev.exercises.findIndex((e) => e.id === exercise.id);
@@ -656,34 +710,20 @@ export default function App() {
     })));
   };
 
-  const handleHardReset = async () => {
-    if (confirm('⚠️ WARNING: This will WIPE the cloud database and restore the default data.ts. Continue?')) {
-      setLoading(true);
-      try {
-        for (const c of initialClasses) {
-          await saveClass(c);
-        }
-        window.location.reload();
-      } catch (e) {
-        alert('Error resetting database. See console.');
-        setLoading(false);
-      }
+  const handleAdminLogin = async () => {
+    setAuthError('');
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      console.error('Sign-in failed:', err);
+      setAuthError('Sign-in did not finish. Please try again.');
     }
   };
 
-  const handleAdminLogin = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (pin === '1234') {
-      sessionStorage.setItem(ADMIN_SESSION_KEY, '1');
-      setRoute('admin');
-    } else alert('Incorrect PIN');
-  };
-
-  const handleAdminLogout = () => {
-    sessionStorage.removeItem(ADMIN_SESSION_KEY);
-    setPin('');
+  const handleAdminLogout = async () => {
     setPreviewFromAdmin(false);
     setRoute('admin_login');
+    await signOut(auth);
   };
 
   const handleExitPreview = () => {
@@ -702,14 +742,24 @@ export default function App() {
   if (route === 'admin_login') {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-slate-100 p-4">
-        <form onSubmit={handleAdminLogin} className="bg-white p-8 rounded-xl shadow-xl border border-slate-200 w-full max-w-sm text-center">
+        <div className="bg-white p-8 rounded-xl shadow-xl border border-slate-200 w-full max-w-sm text-center">
           <Shield className="w-12 h-12 text-blue-600 mx-auto mb-4" />
           <h2 className="text-xl font-bold mb-6 text-slate-800">Admin Command Center</h2>
-          <input type="password" placeholder="Enter PIN" value={pin} onChange={e => setPin(e.target.value)} className="w-full border border-slate-300 rounded-lg p-3 text-center text-xl tracking-widest outline-none focus:border-blue-500 mb-4" autoFocus />
-          <button type="submit" className="w-full bg-blue-600 text-white font-bold py-3 rounded-lg hover:bg-blue-700 flex items-center justify-center gap-2">
-            <Lock className="w-4 h-4" /> Unlock
-          </button>
-        </form>
+          {isAdmin === null ? (
+            <p className="text-sm text-slate-500 flex items-center justify-center gap-2"><Loader2 className="w-4 h-4 animate-spin" /> Checking sign-in...</p>
+          ) : authUser && !isAdmin ? (
+            <div className="space-y-4 text-sm text-slate-600">
+              <p><strong>{authUser.email}</strong> is signed in but isn't an admin for this site.</p>
+              <p className="text-xs text-slate-400 break-all">Account ID: {authUser.uid}</p>
+              <button onClick={() => signOut(auth)} className="w-full border border-slate-300 font-bold py-2.5 rounded-lg hover:bg-slate-50">Sign out</button>
+            </div>
+          ) : (
+            <button onClick={handleAdminLogin} className="w-full bg-blue-600 text-white font-bold py-3 rounded-lg hover:bg-blue-700 flex items-center justify-center gap-2">
+              <Lock className="w-4 h-4" /> Sign in with Google
+            </button>
+          )}
+          {authError && <p className="mt-4 text-sm text-red-600">{authError}</p>}
+        </div>
       </div>
     );
   }
@@ -925,17 +975,6 @@ export default function App() {
               : adminView === 'polls' ? <PollsManager polls={polls} onCreatePoll={handleCreatePoll} />
               : <UnitScheduleBuilder key={`builder-${unit.unit_id}`} unitName={unit.unit_name} onUpdateUnitName={handleUpdateUnitName} syllabus={syllabus} schedule={schedule} teamNames={teamNames} teamSets={unit.teamSets} calendar={activeClass.masterCalendar || []} roster={roster} unit={unit} allUnits={activeClass.units} dailyTeams={activeClass.dailyTeams || {}} onUpdateSyllabus={handleUpdateSyllabus} onAddMatch={handleAddMatch} onUpdateMatch={handleUpdateMatch} onDeleteMatch={handleDeleteMatch} onGenerateTeams={handleGenerateTeams} onMovePlayer={handleMovePlayer} onDeleteTeamSet={handleDeleteTeamSet} onSetParentSportType={handleSetParentSportType} />}
 
-              {adminView === 'builder' && (
-                <div className="mt-16 border-t border-red-200 pt-8 pb-8">
-                  <div className="mx-auto max-w-xl rounded-xl border border-red-200 bg-red-50 p-6 text-center shadow-sm">
-                    <h3 className="mb-2 text-lg font-bold text-red-800">Danger Zone</h3>
-                    <p className="mb-5 text-sm text-red-600">This will permanently wipe all cloud data and restore the default database state. This action cannot be undone.</p>
-                    <button onClick={handleHardReset} className="text-sm font-bold text-white hover:bg-red-700 bg-red-600 px-6 py-2.5 rounded-lg transition shadow-md">
-                      ⚠️ Factory Reset Database
-                    </button>
-                  </div>
-                </div>
-              )}
             </>
        ) : publicView === 'workout' ? (
               <WorkoutPlayer

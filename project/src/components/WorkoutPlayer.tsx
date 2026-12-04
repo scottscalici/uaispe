@@ -67,8 +67,8 @@ export default function WorkoutPlayer({ calendar = [], units = [], classId, work
     const pastDays = processedDays.filter(d => d.fecha < todayStr);
     const futureDays = processedDays.filter(d => d.fecha >= todayStr);
 
-    let mostRecentPast = null;
-    let archived = [];
+    let mostRecentPast: (typeof processedDays)[number] | null = null;
+    let archived: typeof processedDays = [];
 
     if (pastDays.length > 0) {
       mostRecentPast = pastDays[pastDays.length - 1];

@@ -1,0 +1,61 @@
+rules_version = '2';
+
+// Security rules for the gym-class-hub database.
+// - Teachers sign in with Google; an account is an admin when pe_admins/{uid} exists
+//   (added by hand in the Firebase console - nobody can make themselves an admin).
+// - Students only ever read student-safe data (pe_public, workouts, settings, polls) and can
+//   only create their own vote documents. Grades, logs, ratings and lockers are admin-only.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAdmin() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/pe_admins/$(request.auth.uid));
+    }
+
+    match /pe_admins/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+      allow list, write: if false;
+    }
+
+    match /pe_public/{classId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /pe_workout_library/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /pe_settings/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /pe_poll_data/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // One vote per voter per unit: create-only, and the id must match its contents.
+    match /pe_teammate_votes/{voteId} {
+      allow create: if request.resource.data.keys().hasOnly(['classId', 'unitId', 'voterId', 'votedForId', 'timestamp', 'counted'])
+        && request.resource.data.counted == false
+        && voteId == request.resource.data.classId + '_' + request.resource.data.unitId + '_' + request.resource.data.voterId;
+      allow read, update, delete: if isAdmin();
+    }
+
+    // One vote per browser per poll: create-only, and the id must match its contents.
+    match /pe_poll_votes/{voteId} {
+      allow create: if request.resource.data.keys().hasOnly(['pollId', 'voterToken', 'answers', 'timestamp', 'counted'])
+        && request.resource.data.counted == false
+        && voteId == request.resource.data.pollId + '_' + request.resource.data.voterToken;
+      allow read, update, delete: if isAdmin();
+    }
+
+    // Everything else (pe_classes, locks, ...) is admin-only.
+    match /{document=**} {
+      allow read, write: if isAdmin();
+    }
+  }
+}

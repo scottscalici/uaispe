@@ -2,15 +2,23 @@ import {
   doc,
   getDoc,
   setDoc,
+  updateDoc,
+  deleteField,
   onSnapshot,
   runTransaction,
+  collection,
+  query,
+  where,
 } from 'firebase/firestore';
 import { db } from './firebase';
+import { toStoredClass, hydrateClass, toPublicClass } from './classStorage';
 import type { ClassData, WorkoutLibrary, SchoolSettings, Poll } from './types';
 import { initialClasses } from './data';
 import { seedExercises, seedWorkouts } from './workoutSeedData';
 import { centralDb } from './firebase';
 const CLASSES_COLLECTION = 'pe_classes';
+const PUBLIC_CLASSES_COLLECTION = 'pe_public';
+const ADMINS_COLLECTION = 'pe_admins';
 const META_DOC = 'app_meta';
 const WORKOUT_LIBRARY_COLLECTION = 'pe_workout_library';
 const WORKOUT_LIBRARY_DOC = 'data';
@@ -26,12 +34,26 @@ export interface AppMeta {
 }
 
 export async function loadAppMeta(): Promise<AppMeta> {
-  const ref = doc(db, CLASSES_COLLECTION, META_DOC);
-  const snap = await getDoc(ref);
-  if (snap.exists()) {
-    return snap.data() as AppMeta;
+  try {
+    const ref = doc(db, CLASSES_COLLECTION, META_DOC);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      return snap.data() as AppMeta;
+    }
+  } catch {
+    // Students can't read pe_classes; they fall back to the built-in class list.
   }
   return { classIds: initialClasses.map((c) => c.id) };
+}
+
+/** True when the signed-in user has a pe_admins/{uid} document. */
+export async function checkIsAdmin(uid: string): Promise<boolean> {
+  try {
+    const snap = await getDoc(doc(db, ADMINS_COLLECTION, uid));
+    return snap.exists();
+  } catch {
+    return false;
+  }
 }
 
 export async function ensureInitialData(): Promise<void> {
@@ -50,19 +72,34 @@ export async function ensureInitialData(): Promise<void> {
   }
 }
 
+/** Last version of each top-level field known to be in Firestore, per class, as JSON. Lets
+ *  saveClass write only the fields that actually changed, so two open tabs/devices editing
+ *  different things (say attendance on one, the calendar on another) don't wipe each other. */
+const lastStoredFields = new Map<string, Record<string, string>>();
+
+function rememberStored(classId: string, stored: Record<string, unknown>) {
+  lastStoredFields.set(classId, Object.fromEntries(Object.entries(stored).map(([k, v]) => [k, JSON.stringify(v)])));
+}
+
+/** Live class data. Admins (source 'private') get the full pe_classes documents; everyone
+ *  else gets the student-safe pe_public copies. */
 export function subscribeToClasses(
   classIds: string[],
   onUpdate: (classes: ClassData[]) => void,
+  source: 'private' | 'public' = 'private',
 ): () => void {
   const unsubscribers: (() => void)[] = [];
   const classDataMap = new Map<string, ClassData>();
+  const collectionName = source === 'private' ? CLASSES_COLLECTION : PUBLIC_CLASSES_COLLECTION;
 
   classIds.forEach((classId) => {
-    const ref = doc(db, CLASSES_COLLECTION, classId);
+    const ref = doc(db, collectionName, classId);
     const unsub = onSnapshot(ref, (snap) => {
       if (snap.exists()) {
-        classDataMap.set(classId, snap.data() as ClassData);
-      } else {
+        const raw = snap.data() as ClassData;
+        if (source === 'private') rememberStored(classId, raw as unknown as Record<string, unknown>);
+        classDataMap.set(classId, hydrateClass(raw));
+      } else if (source === 'private') {
         const seed = initialClasses.find((c) => c.id === classId);
         if (seed) {
           classDataMap.set(classId, seed);
@@ -70,32 +107,46 @@ export function subscribeToClasses(
         }
       }
       onUpdate(Array.from(classDataMap.values()));
-    });
+    }, (err) => console.error(`Class subscription failed (${collectionName}/${classId}):`, err));
     unsubscribers.push(unsub);
   });
 
   return () => unsubscribers.forEach((u) => u());
 }
 
+/** Saves a class (admin only): only the changed top-level fields of the private document,
+ *  then the student-safe public copy. */
 export async function saveClass(classData: ClassData): Promise<void> {
   const ref = doc(db, CLASSES_COLLECTION, classData.id);
-  await setDoc(ref, stripUndefined(classData));
+  const stored = stripUndefined(toStoredClass(classData)) as Record<string, unknown>;
+  const previous = lastStoredFields.get(classData.id);
+
+  if (!previous) {
+    await setDoc(ref, stored);
+  } else {
+    const changed: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(stored)) {
+      if (previous[key] !== JSON.stringify(value)) changed[key] = value;
+    }
+    for (const key of Object.keys(previous)) {
+      if (!(key in stored)) changed[key] = deleteField();
+    }
+    if (Object.keys(changed).length > 0) await updateDoc(ref, changed as Record<string, never>);
+  }
+  rememberStored(classData.id, stored);
+
+  await setDoc(doc(db, PUBLIC_CLASSES_COLLECTION, classData.id), stripUndefined(toPublicClass(classData)));
 }
 
+/** Student-safe class list (pe_public) for the vote page. */
 export async function loadAllClasses(): Promise<ClassData[]> {
   const meta = await loadAppMeta();
   const result: ClassData[] = [];
   for (const classId of meta.classIds) {
-    const ref = doc(db, CLASSES_COLLECTION, classId);
+    const ref = doc(db, PUBLIC_CLASSES_COLLECTION, classId);
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      result.push(snap.data() as ClassData);
-    } else {
-      const seed = initialClasses.find((c) => c.id === classId);
-      if (seed) {
-        await setDoc(ref, stripUndefined(seed));
-        result.push(seed);
-      }
+      result.push(hydrateClass(snap.data() as ClassData));
     }
   }
   return result;
@@ -137,7 +188,7 @@ export function subscribeToWorkoutLibrary(
     } else {
       const seed: WorkoutLibrary = { exercises: seedExercises, workouts: seedWorkouts };
       onUpdate(seed);
-      void setDoc(ref, stripUndefined(seed));
+      setDoc(ref, stripUndefined(seed)).catch(() => {}); // only an admin can seed it
     }
   });
 }
@@ -163,9 +214,16 @@ export async function saveSchoolSettings(settings: SchoolSettings): Promise<void
 
 export type VoteResult = 'ok' | 'already_voted';
 
+/** True when Firestore refused a write because of security rules (here: the vote document
+ *  already exists, since rules only allow creating a vote, never overwriting one). */
+function isPermissionDenied(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { code?: string }).code === 'permission-denied';
+}
+
 /** One teammate vote, keyed by classId_unitId_voterId so a repeat submission for the same
- *  voter/unit is simply rejected rather than counted twice - the lockout lives here, not in
- *  the browser, so switching devices can't get around it. */
+ *  voter/unit is rejected rather than counted twice - the lockout is enforced by Firestore's
+ *  rules (create-only), so switching devices can't get around it. Students only write the vote
+ *  itself; the teacher's app adds it to the class's teammate points (tallyTeammateVotes). */
 export async function submitTeammateVote(
   classId: string,
   unitId: string,
@@ -173,25 +231,44 @@ export async function submitTeammateVote(
   votedForId: string,
 ): Promise<VoteResult> {
   const voteRef = doc(db, VOTES_COLLECTION, `${classId}_${unitId}_${voterId}`);
-  const classRef = doc(db, CLASSES_COLLECTION, classId);
-
-  return runTransaction(db, async (tx) => {
-    const voteSnap = await tx.get(voteRef);
-    if (voteSnap.exists()) return 'already_voted';
-
-    const classSnap = await tx.get(classRef);
-    if (!classSnap.exists()) throw new Error('Class not found');
-    const classData = classSnap.data() as ClassData;
-    const units = classData.units.map((u) =>
-      u.id === unitId
-        ? { ...u, teammatePoints: { ...u.teammatePoints, [votedForId]: (u.teammatePoints[votedForId] || 0) + 1 } }
-        : u
-    );
-
-    tx.set(voteRef, { classId, unitId, voterId, votedForId, timestamp: Date.now() });
-    tx.update(classRef, { units });
-
+  try {
+    if ((await getDoc(voteRef)).exists()) return 'already_voted';
+  } catch {
+    // Students can't read votes once rules are locked down; the create below still guards.
+  }
+  try {
+    await setDoc(voteRef, { classId, unitId, voterId, votedForId, timestamp: Date.now(), counted: false });
     return 'ok';
+  } catch (err) {
+    if (isPermissionDenied(err)) return 'already_voted';
+    throw err;
+  }
+}
+
+export interface PendingTeammateVote {
+  id: string;
+  classId: string;
+  unitId: string;
+  votedForId: string;
+}
+
+/** Admin only: live feed of teammate votes not yet added to teammate points. */
+export function subscribeToUncountedTeammateVotes(onVotes: (votes: PendingTeammateVote[]) => void): () => void {
+  const q = query(collection(db, VOTES_COLLECTION), where('counted', '==', false));
+  return onSnapshot(q, (snap) => {
+    onVotes(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PendingTeammateVote, 'id'>) })));
+  }, (err) => console.error('Teammate vote feed failed:', err));
+}
+
+/** Admin only: marks a vote counted, exactly once even with several tabs open. Resolves true
+ *  only for the caller that flipped it, who then adds the point. */
+export async function claimTeammateVote(voteId: string): Promise<boolean> {
+  const ref = doc(db, VOTES_COLLECTION, voteId);
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists() || snap.data().counted !== false) return false;
+    tx.update(ref, { counted: true });
+    return true;
   });
 }
 
@@ -230,40 +307,61 @@ export async function loadPolls(): Promise<Poll[]> {
 }
 
 /** One vote, keyed by pollId_voterToken so a repeat submission from the same browser is
- *  rejected rather than counted twice - same lockout shape as submitTeammateVote, just
- *  keyed off a random per-device token instead of a roster id (polls have no roster).
- *  answers covers every question in the poll, submitted together in one visit. */
+ *  rejected rather than counted twice (rules make votes create-only). answers covers every
+ *  question in the poll. The teacher's app adds it to the poll's counts (tallyPollVote). */
 export async function submitPollVote(
   pollId: string,
   answers: { questionId: string; optionId: string }[],
   voterToken: string,
 ): Promise<VoteResult> {
   const voteRef = doc(db, POLL_VOTES_COLLECTION, `${pollId}_${voterToken}`);
-  const pollsRef = doc(db, POLLS_COLLECTION, POLLS_DOC);
-
-  return runTransaction(db, async (tx) => {
-    const voteSnap = await tx.get(voteRef);
-    if (voteSnap.exists()) return 'already_voted';
-
-    const pollsSnap = await tx.get(pollsRef);
-    if (!pollsSnap.exists()) throw new Error('Polls not found');
-    const data = pollsSnap.data() as { polls: Poll[] };
-    const polls = dropLegacyPolls(data.polls).map((p) => {
-      if (p.id !== pollId) return p;
-      return {
-        ...p,
-        questions: p.questions.map((q) => {
-          const answer = answers.find((a) => a.questionId === q.id);
-          if (!answer) return q;
-          return { ...q, options: q.options.map((o) => (o.id === answer.optionId ? { ...o, votes: o.votes + 1 } : o)) };
-        }),
-      };
-    });
-
-    tx.set(voteRef, { pollId, voterToken, answers, timestamp: Date.now() });
-    tx.update(pollsRef, { polls });
-
+  try {
+    if ((await getDoc(voteRef)).exists()) return 'already_voted';
+  } catch {
+    // Not readable by students once rules are locked down; the create below still guards.
+  }
+  try {
+    await setDoc(voteRef, { pollId, voterToken, answers, timestamp: Date.now(), counted: false });
     return 'ok';
+  } catch (err) {
+    if (isPermissionDenied(err)) return 'already_voted';
+    throw err;
+  }
+}
+
+/** Admin only: ids of poll votes not yet added to their poll's counts. */
+export function subscribeToUncountedPollVotes(onVotes: (voteIds: string[]) => void): () => void {
+  const q = query(collection(db, POLL_VOTES_COLLECTION), where('counted', '==', false));
+  return onSnapshot(q, (snap) => onVotes(snap.docs.map((d) => d.id)),
+    (err) => console.error('Poll vote feed failed:', err));
+}
+
+/** Admin only: adds one vote to its poll's counts and marks it counted, in one transaction so
+ *  it's counted exactly once. */
+export async function tallyPollVote(voteId: string): Promise<void> {
+  const voteRef = doc(db, POLL_VOTES_COLLECTION, voteId);
+  const pollsRef = doc(db, POLLS_COLLECTION, POLLS_DOC);
+  await runTransaction(db, async (tx) => {
+    const voteSnap = await tx.get(voteRef);
+    if (!voteSnap.exists() || voteSnap.data().counted !== false) return;
+    const { pollId, answers } = voteSnap.data() as { pollId: string; answers: { questionId: string; optionId: string }[] };
+    const pollsSnap = await tx.get(pollsRef);
+    if (pollsSnap.exists()) {
+      const data = pollsSnap.data() as { polls: Poll[] };
+      const polls = dropLegacyPolls(data.polls).map((p) => {
+        if (p.id !== pollId) return p;
+        return {
+          ...p,
+          questions: p.questions.map((q) => {
+            const answer = answers.find((a) => a.questionId === q.id);
+            if (!answer) return q;
+            return { ...q, options: q.options.map((o) => (o.id === answer.optionId ? { ...o, votes: o.votes + 1 } : o)) };
+          }),
+        };
+      });
+      tx.update(pollsRef, { polls });
+    }
+    tx.update(voteRef, { counted: true });
   });
 }
 
