@@ -1,6 +1,7 @@
 import { useState, useMemo, useEffect } from 'react';
 import { CalendarDays, Clock, ListTodo, Target, Plus, Trash2, Link as LinkIcon, ArrowUp, ArrowDown, Printer, MapPin, Users, Dumbbell, Share2, NotebookPen, StickyNote } from 'lucide-react';
-import type { CalendarDay, UnitData, LessonPlanItem, LessonPlan, WorkoutLibrary, SharedDayPlan } from '../types';
+import type { CalendarDay, UnitData, LessonPlanItem, LessonPlan, WorkoutLibrary, SharedDayPlan, SyllabusData } from '../types';
+import { newActivityId, setDayActivity } from '../unitActivities';
 
 interface Props {
   calendar: CalendarDay[];
@@ -10,6 +11,7 @@ interface Props {
   onUpdateCalendarDay: (dateStr: string, updates: Partial<CalendarDay>) => void;
   onAssignWorkout: (dateStr: string, workoutId: string | null) => void;
   onUpdateSharedDayPlan: (linkId: string, day: number, plan: SharedDayPlan) => void;
+  onUpdateUnitSyllabus: (linkId: string, updater: (s: SyllabusData) => SyllabusData) => void;
 }
 
 const DEFAULT_TIMELINE: LessonPlanItem[] = [
@@ -20,7 +22,7 @@ const DEFAULT_TIMELINE: LessonPlanItem[] = [
   { id: '5', time: '11:50', activity: 'Cool Down & Check Out', details: 'Check posted teams for tomorrow.' }
 ];
 
-export default function DailyPlanner({ calendar, units, classId, workoutLibrary, onUpdateCalendarDay, onAssignWorkout, onUpdateSharedDayPlan }: Props) {
+export default function DailyPlanner({ calendar, units, classId, workoutLibrary, onUpdateCalendarDay, onAssignWorkout, onUpdateSharedDayPlan, onUpdateUnitSyllabus }: Props) {
   // Each class only ever meets on one cycle (e.g. "3A" is the A-Day section) - locked
   // permanently off the class itself so planning one cycle's days never mixes in the other's.
   const cycle = classId.includes('A') ? 'A' : classId.includes('B') ? 'B' : null;
@@ -99,7 +101,46 @@ export default function DailyPlanner({ calendar, units, classId, workoutLibrary,
     setPlan({ timeline: newTimeline });
   };
 
+  // Timeline blocks can link to an activity in the unit's activity list. Linking also puts that
+  // activity on the linked unit day's student page; unlinking the last block that uses it on
+  // this day takes it back off.
+  const library = activeUnit?.syllabus.activity_library || [];
+  const linkedDay = linkedSyllabusData?.day ?? null;
+
+  const updateUnitDayActivity = (activityId: string, picked: boolean, extra?: (s: SyllabusData) => SyllabusData) => {
+    if (!activeUnit) return;
+    onUpdateUnitSyllabus(activeUnit.unit.sport_type, (s) => {
+      const base = extra ? extra(s) : s;
+      return linkedDay != null ? setDayActivity(base, linkedDay, activityId, picked) : base;
+    });
+  };
+
+  const linkBlockToActivity = (index: number, value: string) => {
+    const item = plan.timeline[index];
+    const previousId = item.activityId;
+    if (value === '__new') {
+      if (!activeUnit) return;
+      const id = newActivityId();
+      const name = item.activity.trim() || prompt('Name of the new activity?') || 'New activity';
+      updateUnitDayActivity(id, true, (s) => ({ ...s, activity_library: [...(s.activity_library || []), { id, name, overview: item.details.trim() || undefined }] }));
+      updateTimelineItem(index, { activityId: id, activity: name });
+    } else if (value) {
+      const a = library.find((x) => x.id === value);
+      updateUnitDayActivity(value, true);
+      updateTimelineItem(index, { activityId: value, activity: item.activity.trim() ? item.activity : (a?.name || '') });
+    } else {
+      updateTimelineItem(index, { activityId: undefined });
+    }
+    if (previousId && previousId !== value && !plan.timeline.some((t, i) => i !== index && t.activityId === previousId)) {
+      updateUnitDayActivity(previousId, false);
+    }
+  };
+
   const removeTimelineItem = (index: number) => {
+    const removedId = plan.timeline[index]?.activityId;
+    if (removedId && !plan.timeline.some((t, i) => i !== index && t.activityId === removedId)) {
+      updateUnitDayActivity(removedId, false);
+    }
     const newTimeline = plan.timeline.filter((_, i) => i !== index);
     setPlan({ timeline: newTimeline });
   };
@@ -437,6 +478,35 @@ export default function DailyPlanner({ calendar, units, classId, workoutLibrary,
                     placeholder="Specific variations, rules, or teacher notes (e.g. 1st race run, 2nd dribble...)"
                     className="w-full bg-white border border-slate-300 rounded p-2 text-sm text-slate-600 focus:border-indigo-500 outline-none min-h-[60px] resize-y"
                   />
+                  {activeUnit && (() => {
+                    const linked = item.activityId ? library.find((a) => a.id === item.activityId) : undefined;
+                    return (
+                      <div className="space-y-1.5">
+                        <select
+                          value={linked ? linked.id : ''}
+                          onChange={e => linkBlockToActivity(index, e.target.value)}
+                          className="w-full sm:w-auto rounded border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-600"
+                        >
+                          <option value="">No linked activity</option>
+                          {library.map(a => <option key={a.id} value={a.id}>{a.name || 'Untitled activity'}</option>)}
+                          <option value="__new">+ Save this block as a new {activeUnit.unit.unit_name} activity</option>
+                        </select>
+                        {linked && (
+                          <details className="rounded border border-blue-100 bg-blue-50 px-3 py-2 text-xs text-blue-900">
+                            <summary className="cursor-pointer font-bold">
+                              {linked.name}{linkedDay != null ? ` · on Day ${linkedDay}'s student page` : ''}
+                            </summary>
+                            {linked.overview && <p className="mt-1 italic">{linked.overview}</p>}
+                            {linked.setup && <p className="mt-1"><strong>Setup:</strong> {linked.setup}</p>}
+                            {linked.equipment && <p className="mt-1"><strong>Equipment:</strong> {linked.equipment}</p>}
+                            {!!linked.rules?.length && <ul className="mt-1 list-disc pl-4">{linked.rules.map((r, k) => <li key={k}>{r}</li>)}</ul>}
+                            {!!linked.stages?.length && <ol className="mt-1 list-decimal pl-4">{linked.stages.map((r, k) => <li key={k}>{r}</li>)}</ol>}
+                            <p className="mt-1 text-blue-500">Edit it in the unit's Activities list.</p>
+                          </details>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
             ))}

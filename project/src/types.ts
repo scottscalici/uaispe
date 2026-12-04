@@ -23,6 +23,8 @@ export interface LessonPlanItem {
   time: string;
   activity: string;
   details: string;
+  /** Optional link to an activity in the unit's activity list (SyllabusData.activity_library). */
+  activityId?: string;
 }
 
 export interface LessonPlan {
@@ -231,6 +233,19 @@ export interface Activity {
   image?: MediaImage;
 }
 
+/** An activity written once in a unit and picked for any of its days. Students see it on each
+ *  day it's picked for (DayPlan.activities is rebuilt from these - see unitActivities.ts). */
+export interface UnitActivity {
+  id: string;
+  name: string;
+  overview?: string;
+  setup?: string;
+  equipment?: string;
+  rules?: string[];
+  /** Progressions run in order, e.g. 1 hit, 2 hits, 3 hits, 3v3. */
+  stages?: string[];
+}
+
 export interface KeyTerm {
   term: string;
   definition: string;
@@ -246,6 +261,8 @@ export interface DayPlan {
   key_terms?: KeyTerm[]; 
   /** Teacher-only; never rendered on student pages. */
   teacher_plan?: SharedDayPlan;
+  /** Ids of the unit's activities picked for this day. `activities` is rebuilt from these. */
+  activity_ids?: string[];
 }
 
 export interface GlobalConnections {
@@ -261,6 +278,8 @@ export interface SyllabusData {
   equipment?: EquipmentItem[];
   rules?: string[];
   unit_plan?: DayPlan[];
+  /** The unit's activities, written once and picked per day (DayPlan.activity_ids). */
+  activity_library?: UnitActivity[];
   key_terms?: KeyTerm[]; 
   global_connections?: GlobalConnections;
 }

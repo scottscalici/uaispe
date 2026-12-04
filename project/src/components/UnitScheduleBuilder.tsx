@@ -1,5 +1,7 @@
 import { useState, useMemo } from 'react';
 import { Plus, Trash2, BookOpen, CalendarPlus, Save, Swords, Users, Trophy, Pencil, X, Wand2, User, Link as LinkIcon, Unlink, CalendarDays, ListTree, GitMerge } from 'lucide-react';
+import { newActivityId, syncDayActivities } from '../unitActivities';
+import type { UnitActivity } from '../types';
 import type { SyllabusData, ScheduleData, Match, CalendarDay, MatchType, TeamSet, Unit, Player, Team, UnitData, DailyTeamSnapshot, MinigameTeamGroup } from '../types';
 import { soloWinnerCounts } from '../standings';
 import TeamCreator from './TeamCreator';
@@ -135,6 +137,29 @@ function UnitPlanEditor({ unitName, onUpdateUnitName, syllabus, onSave, unit, sc
     update({ unit_plan });
   };
   const removeDay = (i: number) => update({ unit_plan: (draft.unit_plan ?? []).filter((_, idx) => idx !== i) });
+
+  // Unit activity list: each activity is written once and picked for any number of days.
+  const library = draft.activity_library ?? [];
+  const addActivity = (name = '') => {
+    const activity: UnitActivity = { id: newActivityId(), name };
+    update({ activity_library: [...library, activity] });
+    return activity.id;
+  };
+  const updateActivity = (id: string, patch: Partial<UnitActivity>) =>
+    update({ activity_library: library.map((a) => (a.id === id ? { ...a, ...patch } : a)) });
+  const removeActivity = (id: string) => {
+    if (!confirm('Delete this activity from the unit? It will also be removed from any days that use it.')) return;
+    update({
+      activity_library: library.filter((a) => a.id !== id),
+      unit_plan: (draft.unit_plan ?? []).map((d) => (d.activity_ids ? { ...d, activity_ids: d.activity_ids.filter((x) => x !== id) } : d)),
+    });
+  };
+  const setDayActivityIds = (i: number, ids: string[]) => {
+    const unit_plan = [...(draft.unit_plan ?? [])];
+    unit_plan[i] = { ...unit_plan[i], activity_ids: ids };
+    update({ unit_plan });
+  };
+  const lines = (v: string) => v.split('\n');
   
   return (
     <div className="space-y-4">
@@ -244,8 +269,86 @@ function UnitPlanEditor({ unitName, onUpdateUnitName, syllabus, onSave, unit, sc
                   <input value={d.discussion ?? ''} onChange={(e) => updateDay(i, 'discussion', e.target.value)} className="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm" />
                 </label>
               </div>
+              <div className="mt-2">
+                <span className="mb-1 block text-xs font-semibold uppercase text-slate-500">Activities (students see these)</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(d.activity_ids ?? []).map((id: string) => {
+                    const a = library.find((x) => x.id === id);
+                    if (!a) return null;
+                    return (
+                      <span key={id} className="flex items-center gap-1 rounded-full bg-blue-100 px-2.5 py-1 text-xs font-semibold text-blue-800">
+                        {a.name || 'Untitled activity'}
+                        <button onClick={() => setDayActivityIds(i, (d.activity_ids ?? []).filter((x: string) => x !== id))} title="Remove from this day" className="text-blue-500 hover:text-red-600"><X className="h-3 w-3" /></button>
+                      </span>
+                    );
+                  })}
+                  <select
+                    value=""
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (!v) return;
+                      const id = v === '__new' ? addActivity(prompt('Name of the new activity?') || 'New activity') : v;
+                      setDayActivityIds(i, [...(d.activity_ids ?? []).filter((x: string) => x !== id), id]);
+                    }}
+                    className="rounded-md border border-slate-300 px-2 py-1 text-xs text-slate-600"
+                  >
+                    <option value="">+ Add activity...</option>
+                    {library.filter((a) => !(d.activity_ids ?? []).includes(a.id)).map((a) => <option key={a.id} value={a.id}>{a.name || 'Untitled activity'}</option>)}
+                    <option value="__new">+ New activity...</option>
+                  </select>
+                </div>
+              </div>
             </div>
           ))}
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div className="mb-1 flex items-center justify-between">
+          <h3 className="text-sm font-bold uppercase text-slate-500">Activities</h3>
+          <button onClick={() => addActivity()} className="flex items-center gap-1 rounded-md bg-blue-50 px-2.5 py-1 text-xs font-bold text-blue-700 hover:bg-blue-100"><Plus className="h-3.5 w-3.5" /> Add Activity</button>
+        </div>
+        <p className="mb-3 text-xs text-slate-400">Write each warm-up, relay or game once, then pick it for any day above or link it from the Daily Planner. Edits here update every day that uses it, for both classes.</p>
+        <div className="space-y-3">
+          {library.map((a) => {
+            const usedOn = (draft.unit_plan ?? []).filter((d) => d.activity_ids?.includes(a.id)).map((d) => d.day);
+            return (
+              <details key={a.id} className="rounded-lg border border-slate-200 p-3">
+                <summary className="flex cursor-pointer items-center justify-between gap-2 text-sm font-bold text-slate-800">
+                  <span>{a.name || 'Untitled activity'}</span>
+                  <span className="text-xs font-normal text-slate-400">{usedOn.length ? `Day ${usedOn.join(', ')}` : 'Not on any day yet'}</span>
+                </summary>
+                <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <label className="block sm:col-span-2">
+                    <span className="mb-1 block text-xs font-semibold uppercase text-slate-500">Name</span>
+                    <input value={a.name} onChange={(e) => updateActivity(a.id, { name: e.target.value })} className="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm" />
+                  </label>
+                  <label className="block sm:col-span-2">
+                    <span className="mb-1 block text-xs font-semibold uppercase text-slate-500">Overview</span>
+                    <input value={a.overview ?? ''} onChange={(e) => updateActivity(a.id, { overview: e.target.value })} className="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm" />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-xs font-semibold uppercase text-slate-500">Setup and space</span>
+                    <input value={a.setup ?? ''} onChange={(e) => updateActivity(a.id, { setup: e.target.value })} className="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm" />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-xs font-semibold uppercase text-slate-500">Equipment</span>
+                    <input value={a.equipment ?? ''} onChange={(e) => updateActivity(a.id, { equipment: e.target.value })} className="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm" />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-xs font-semibold uppercase text-slate-500">Rules (one per line)</span>
+                    <textarea value={(a.rules ?? []).join('\n')} onChange={(e) => updateActivity(a.id, { rules: lines(e.target.value) })} className="min-h-[110px] w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm" />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-xs font-semibold uppercase text-slate-500">Stages, in order (one per line)</span>
+                    <textarea value={(a.stages ?? []).join('\n')} onChange={(e) => updateActivity(a.id, { stages: lines(e.target.value) })} className="min-h-[110px] w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm" />
+                  </label>
+                </div>
+                <button onClick={() => removeActivity(a.id)} className="mt-2 flex items-center gap-1 text-xs font-semibold text-red-500 hover:text-red-700"><Trash2 className="h-3.5 w-3.5" /> Delete activity</button>
+              </details>
+            );
+          })}
+          {library.length === 0 && <p className="rounded-lg border-2 border-dashed border-slate-200 p-4 text-center text-sm italic text-slate-400">No activities yet.</p>}
         </div>
       </div>
 
@@ -263,7 +366,7 @@ function UnitPlanEditor({ unitName, onUpdateUnitName, syllabus, onSave, unit, sc
         </div>
       </div>
 
-      <button onClick={() => onSave(draft)} className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-3 text-sm font-bold text-white hover:bg-emerald-700">
+      <button onClick={() => onSave(syncDayActivities({ ...draft, activity_library: library.map((a) => ({ ...a, rules: a.rules?.filter((r) => r.trim() !== ''), stages: a.stages?.filter((r) => r.trim() !== '') })) }))} className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-3 text-sm font-bold text-white hover:bg-emerald-700">
         <Save className="h-4 w-4" /> Save Student Syllabus
       </button>
 

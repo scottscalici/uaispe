@@ -11,6 +11,7 @@ import type {
 import { initialClasses } from './data';
 import { seedExercises, seedWorkouts } from './workoutSeedData';
 import { emptyLog } from './grading';
+import { migrateUnitActivities, syncDayActivities } from './unitActivities';
 import { loadAppMeta, ensureInitialData, subscribeToClasses, saveClass, subscribeToWorkoutLibrary, saveWorkoutLibrary, subscribeToSchoolSettings, saveSchoolSettings, subscribeToPolls, savePolls, subscribeToQuarters, saveQuarters, checkIsAdmin, subscribeToUncountedTeammateVotes, claimTeammateVote, subscribeToUncountedPollVotes, tallyPollVote } from './firestore';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import { auth, googleProvider } from './firebase';
@@ -255,7 +256,7 @@ export default function App() {
                    return { ...m, id: safeId };
                 });
 
-                return { ...currentUnit, schedule: { ...currentUnit.schedule, matches: fixedMatches } };
+                return { ...currentUnit, syllabus: migrateUnitActivities(currentUnit.syllabus || { display_name: currentUnit.unit.unit_name }), schedule: { ...currentUnit.schedule, matches: fixedMatches } };
               });
 
               let newGradebook = c.gradebook || {};
@@ -751,14 +752,25 @@ export default function App() {
   const handleUpdateSyllabus = (s: SyllabusData) => {
     const targetLinkID = activeUnitData?.unit.sport_type;
     if (!targetLinkID) return;
+    const synced = syncDayActivities(s);
     
     setClasses(prev => prev.map(c => ({
       ...c,
       units: c.units.map(u => 
         u.unit.sport_type === targetLinkID 
-          ? { ...u, syllabus: s } 
+          ? { ...u, syllabus: synced } 
           : u
       )
+    })));
+  };
+
+  // Updates one unit's syllabus (matched by its sport_type link, so every class's copy) from
+  // outside the unit editor - used by the Daily Planner to add activities to the unit's list
+  // and pick them for a day.
+  const handleUpdateUnitSyllabus = (linkId: string, updater: (s: SyllabusData) => SyllabusData) => {
+    setClasses(prev => prev.map(c => ({
+      ...c,
+      units: c.units.map(u => u.unit.sport_type === linkId ? { ...u, syllabus: syncDayActivities(updater(u.syllabus)) } : u),
     })));
   };
 
@@ -929,6 +941,11 @@ export default function App() {
             )}
             {route === 'admin' && <SaveStatusIndicator saving={saving} firestoreReady={firestoreReady} loadError={loadError} />}
             {route === 'admin' && (
+              <button onClick={() => { setPreviewFromAdmin(false); if (window.location.hash === '#admin') history.replaceState(null, '', window.location.pathname); setRoute('student'); }} title="Go to the student portal (you stay signed in)" className="flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-sm font-bold text-white hover:bg-blue-500 transition">
+                <Eye className="h-4 w-4" /> Student View
+              </button>
+            )}
+            {route === 'admin' && (
               <button onClick={handleAdminLogout} title="Log out of admin" className="flex items-center gap-1.5 rounded-lg bg-slate-800 px-3 py-1.5 text-sm font-bold text-slate-300 hover:bg-slate-700 hover:text-white transition">
                 <LogOut className="h-4 w-4" /> Log Out
               </button>
@@ -1049,7 +1066,7 @@ export default function App() {
                     {calendarSubTab === 'calendar' ? (
                       <MasterCalendarBuilder key={`cal-${activeClassId}`} calendar={activeClass.masterCalendar || []} classId={activeClassId} workoutLibrary={workoutLibrary} onSave={(cal) => updateClass(c => ({ ...c, masterCalendar: cal }))} />
                     ) : calendarSubTab === 'planner' ? (
-                      <DailyPlanner key={`plan-${activeClassId}`} calendar={activeClass.masterCalendar || []} units={activeClass.units || []} classId={activeClassId} workoutLibrary={workoutLibrary} onUpdateCalendarDay={(dateStr, updates) => updateClass(c => ({ ...c, masterCalendar: (c.masterCalendar || []).map(day => day.fecha === dateStr ? { ...day, ...updates } : day) }))} onAssignWorkout={handleAssignWorkout} onUpdateSharedDayPlan={handleUpdateSharedDayPlan} />
+                      <DailyPlanner key={`plan-${activeClassId}`} calendar={activeClass.masterCalendar || []} units={activeClass.units || []} classId={activeClassId} workoutLibrary={workoutLibrary} onUpdateCalendarDay={(dateStr, updates) => updateClass(c => ({ ...c, masterCalendar: (c.masterCalendar || []).map(day => day.fecha === dateStr ? { ...day, ...updates } : day) }))} onAssignWorkout={handleAssignWorkout} onUpdateSharedDayPlan={handleUpdateSharedDayPlan} onUpdateUnitSyllabus={handleUpdateUnitSyllabus} />
                     ) : calendarSubTab === 'workouts' ? (
                       <WorkoutBuilder library={workoutLibrary} onSaveExercise={handleSaveExercise} onDeleteExercise={handleDeleteExercise} onSaveWorkout={handleSaveWorkout} onDeleteWorkout={handleDeleteWorkout} />
                     ) : (
