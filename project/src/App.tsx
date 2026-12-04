@@ -787,8 +787,25 @@ export default function App() {
 
   const handleAdminLogout = async () => {
     setPreviewFromAdmin(false);
-    setRoute('admin_login');
+    if (window.location.hash === '#admin') history.replaceState(null, '', window.location.pathname);
+    setRoute('student');
     await signOut(auth);
+  };
+
+  // Sign-in from the student portal's small "Teacher" link: admins go straight to the admin
+  // view; any other account (say a student who clicked it) is signed right back out.
+  const handleTeacherSignIn = async () => {
+    try {
+      const { user } = await signInWithPopup(auth, googleProvider);
+      if (await checkIsAdmin(user.uid)) {
+        setRoute('admin');
+      } else {
+        await signOut(auth);
+        alert("That account isn't set up as a teacher account for this site.");
+      }
+    } catch (err) {
+      console.error('Sign-in failed:', err);
+    }
   };
 
   const handleExitPreview = () => {
@@ -888,6 +905,16 @@ export default function App() {
               {previewFromAdmin && (
                 <button onClick={handleExitPreview} className="flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-sm font-bold text-amber-950 shadow-sm hover:bg-amber-300 transition">
                   <LogOut className="h-4 w-4" /> Exit Preview → Back to Admin
+                </button>
+              )}
+              {!previewFromAdmin && isAdmin && (
+                <button onClick={() => setRoute('admin')} className="flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-sm font-bold text-amber-950 shadow-sm hover:bg-amber-300 transition">
+                  <Shield className="h-4 w-4" /> Admin
+                </button>
+              )}
+              {!authUser && isAdmin === false && (
+                <button onClick={handleTeacherSignIn} title="Teacher sign-in" className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-semibold text-white/40 hover:bg-white/10 hover:text-white/80 transition">
+                  <LogIn className="h-3.5 w-3.5" /> Teacher
                 </button>
               )}
             </nav>
