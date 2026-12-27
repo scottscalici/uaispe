@@ -1,6 +1,9 @@
 import { useState, useMemo } from 'react';
 import { Plus, Trash2, BookOpen, CalendarPlus, Save, Swords, Users, Trophy, Pencil, X, Wand2, User, Link as LinkIcon, Unlink, CalendarDays, ListTree, GitMerge } from 'lucide-react';
-import type { SyllabusData, ScheduleData, Match, CalendarDay, MatchType, TeamSet, Unit, Player, Team, UnitData, DailyTeamSnapshot } from '../types';
+import { newActivityId, syncDayActivities } from '../unitActivities';
+import type { UnitActivity } from '../types';
+import type { SyllabusData, ScheduleData, Match, CalendarDay, MatchType, TeamSet, Unit, Player, Team, UnitData, DailyTeamSnapshot, MinigameTeamGroup } from '../types';
+import { soloWinnerCounts } from '../standings';
 import TeamCreator from './TeamCreator';
 
 interface Props {
@@ -134,6 +137,29 @@ function UnitPlanEditor({ unitName, onUpdateUnitName, syllabus, onSave, unit, sc
     update({ unit_plan });
   };
   const removeDay = (i: number) => update({ unit_plan: (draft.unit_plan ?? []).filter((_, idx) => idx !== i) });
+
+  // Unit activity list: each activity is written once and picked for any number of days.
+  const library = draft.activity_library ?? [];
+  const addActivity = (name = '') => {
+    const activity: UnitActivity = { id: newActivityId(), name };
+    update({ activity_library: [...library, activity] });
+    return activity.id;
+  };
+  const updateActivity = (id: string, patch: Partial<UnitActivity>) =>
+    update({ activity_library: library.map((a) => (a.id === id ? { ...a, ...patch } : a)) });
+  const removeActivity = (id: string) => {
+    if (!confirm('Delete this activity from the unit? It will also be removed from any days that use it.')) return;
+    update({
+      activity_library: library.filter((a) => a.id !== id),
+      unit_plan: (draft.unit_plan ?? []).map((d) => (d.activity_ids ? { ...d, activity_ids: d.activity_ids.filter((x) => x !== id) } : d)),
+    });
+  };
+  const setDayActivityIds = (i: number, ids: string[]) => {
+    const unit_plan = [...(draft.unit_plan ?? [])];
+    unit_plan[i] = { ...unit_plan[i], activity_ids: ids };
+    update({ unit_plan });
+  };
+  const lines = (v: string) => v.split('\n');
   
   return (
     <div className="space-y-4">
@@ -243,8 +269,86 @@ function UnitPlanEditor({ unitName, onUpdateUnitName, syllabus, onSave, unit, sc
                   <input value={d.discussion ?? ''} onChange={(e) => updateDay(i, 'discussion', e.target.value)} className="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm" />
                 </label>
               </div>
+              <div className="mt-2">
+                <span className="mb-1 block text-xs font-semibold uppercase text-slate-500">Activities (students see these)</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(d.activity_ids ?? []).map((id: string) => {
+                    const a = library.find((x) => x.id === id);
+                    if (!a) return null;
+                    return (
+                      <span key={id} className="flex items-center gap-1 rounded-full bg-blue-100 px-2.5 py-1 text-xs font-semibold text-blue-800">
+                        {a.name || 'Untitled activity'}
+                        <button onClick={() => setDayActivityIds(i, (d.activity_ids ?? []).filter((x: string) => x !== id))} title="Remove from this day" className="text-blue-500 hover:text-red-600"><X className="h-3 w-3" /></button>
+                      </span>
+                    );
+                  })}
+                  <select
+                    value=""
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (!v) return;
+                      const id = v === '__new' ? addActivity(prompt('Name of the new activity?') || 'New activity') : v;
+                      setDayActivityIds(i, [...(d.activity_ids ?? []).filter((x: string) => x !== id), id]);
+                    }}
+                    className="rounded-md border border-slate-300 px-2 py-1 text-xs text-slate-600"
+                  >
+                    <option value="">+ Add activity...</option>
+                    {library.filter((a) => !(d.activity_ids ?? []).includes(a.id)).map((a) => <option key={a.id} value={a.id}>{a.name || 'Untitled activity'}</option>)}
+                    <option value="__new">+ New activity...</option>
+                  </select>
+                </div>
+              </div>
             </div>
           ))}
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div className="mb-1 flex items-center justify-between">
+          <h3 className="text-sm font-bold uppercase text-slate-500">Activities</h3>
+          <button onClick={() => addActivity()} className="flex items-center gap-1 rounded-md bg-blue-50 px-2.5 py-1 text-xs font-bold text-blue-700 hover:bg-blue-100"><Plus className="h-3.5 w-3.5" /> Add Activity</button>
+        </div>
+        <p className="mb-3 text-xs text-slate-400">Write each warm-up, relay or game once, then pick it for any day above or link it from the Daily Planner. Edits here update every day that uses it, for both classes.</p>
+        <div className="space-y-3">
+          {library.map((a) => {
+            const usedOn = (draft.unit_plan ?? []).filter((d) => d.activity_ids?.includes(a.id)).map((d) => d.day);
+            return (
+              <details key={a.id} className="rounded-lg border border-slate-200 p-3">
+                <summary className="flex cursor-pointer items-center justify-between gap-2 text-sm font-bold text-slate-800">
+                  <span>{a.name || 'Untitled activity'}</span>
+                  <span className="text-xs font-normal text-slate-400">{usedOn.length ? `Day ${usedOn.join(', ')}` : 'Not on any day yet'}</span>
+                </summary>
+                <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <label className="block sm:col-span-2">
+                    <span className="mb-1 block text-xs font-semibold uppercase text-slate-500">Name</span>
+                    <input value={a.name} onChange={(e) => updateActivity(a.id, { name: e.target.value })} className="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm" />
+                  </label>
+                  <label className="block sm:col-span-2">
+                    <span className="mb-1 block text-xs font-semibold uppercase text-slate-500">Overview</span>
+                    <input value={a.overview ?? ''} onChange={(e) => updateActivity(a.id, { overview: e.target.value })} className="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm" />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-xs font-semibold uppercase text-slate-500">Setup and space</span>
+                    <input value={a.setup ?? ''} onChange={(e) => updateActivity(a.id, { setup: e.target.value })} className="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm" />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-xs font-semibold uppercase text-slate-500">Equipment</span>
+                    <input value={a.equipment ?? ''} onChange={(e) => updateActivity(a.id, { equipment: e.target.value })} className="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm" />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-xs font-semibold uppercase text-slate-500">Rules (one per line)</span>
+                    <textarea value={(a.rules ?? []).join('\n')} onChange={(e) => updateActivity(a.id, { rules: lines(e.target.value) })} className="min-h-[110px] w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm" />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-xs font-semibold uppercase text-slate-500">Stages, in order (one per line)</span>
+                    <textarea value={(a.stages ?? []).join('\n')} onChange={(e) => updateActivity(a.id, { stages: lines(e.target.value) })} className="min-h-[110px] w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm" />
+                  </label>
+                </div>
+                <button onClick={() => removeActivity(a.id)} className="mt-2 flex items-center gap-1 text-xs font-semibold text-red-500 hover:text-red-700"><Trash2 className="h-3.5 w-3.5" /> Delete activity</button>
+              </details>
+            );
+          })}
+          {library.length === 0 && <p className="rounded-lg border-2 border-dashed border-slate-200 p-4 text-center text-sm italic text-slate-400">No activities yet.</p>}
         </div>
       </div>
 
@@ -262,7 +366,7 @@ function UnitPlanEditor({ unitName, onUpdateUnitName, syllabus, onSave, unit, sc
         </div>
       </div>
 
-      <button onClick={() => onSave(draft)} className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-3 text-sm font-bold text-white hover:bg-emerald-700">
+      <button onClick={() => onSave(syncDayActivities({ ...draft, activity_library: library.map((a) => ({ ...a, rules: a.rules?.filter((r) => r.trim() !== ''), stages: a.stages?.filter((r) => r.trim() !== '') })) }))} className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-3 text-sm font-bold text-white hover:bg-emerald-700">
         <Save className="h-4 w-4" /> Save Student Syllabus
       </button>
 
@@ -395,7 +499,7 @@ function ActivityLog({ unit, schedule, allUnits, calendar, dailyTeams }: any) {
                         const teams = resolveTeams(dayUnit, m.date_str, m.team_set_id);
                         return (
                           <div key={m.id} className="flex flex-wrap items-center gap-2 rounded-md bg-indigo-50/50 border border-indigo-100 px-2.5 py-1.5 text-xs">
-                            <span className="flex items-center gap-1 font-bold text-indigo-700"><Users className="h-3 w-3" /> Mini-Games</span>
+                            <span className="flex items-center gap-1 font-bold text-indigo-700"><Users className="h-3 w-3" /> {m.home_team || 'Mini-Games & Relays'}</span>
                             <span className="text-slate-500">{m.time} - {m.location}</span>
                             <span className="flex flex-wrap gap-1.5">
                               {teams?.map((t: Team) => (
@@ -409,15 +513,20 @@ function ActivityLog({ unit, schedule, allUnits, calendar, dailyTeams }: any) {
                         );
                       }
                       if (m.match_type === 'solo') {
-                        const soloRosterNames = dayUnit.baseTeams.flatMap((t: Team) => t.players)
-                          .filter((p) => (m.winner_player_ids || []).includes(p.id))
-                          .map((p) => p.name);
+                        const flatPlayers = dayUnit.baseTeams.flatMap((t: Team) => t.players);
+                        const soloRosterLabels = Object.entries(soloWinnerCounts(m))
+                          .filter(([, count]) => count > 0)
+                          .map(([id, count]) => {
+                            const name = flatPlayers.find((p: Player) => p.id === id)?.name;
+                            return name ? (count > 1 ? `${name} ×${count}` : name) : null;
+                          })
+                          .filter(Boolean);
                         return (
                           <div key={m.id} className="flex flex-wrap items-center gap-2 rounded-md bg-purple-50/50 border border-purple-100 px-2.5 py-1.5 text-xs">
                             <span className="flex items-center gap-1 font-bold text-purple-700"><User className="h-3 w-3" /> {m.home_team || 'Individual Event'}</span>
                             <span className="text-slate-500">{m.time} - {m.location}</span>
-                            {soloRosterNames.length > 0 ? (
-                              <span className="flex items-center gap-1 font-semibold text-slate-700"><Trophy className="h-3 w-3 text-amber-500" /> {soloRosterNames.join(' & ')}</span>
+                            {soloRosterLabels.length > 0 ? (
+                              <span className="flex items-center gap-1 font-semibold text-slate-700"><Trophy className="h-3 w-3 text-amber-500" /> {soloRosterLabels.join(' & ')}</span>
                             ) : (
                               <span className="italic text-slate-400">Winner pending</span>
                             )}
@@ -497,8 +606,12 @@ function ScheduleEditor({
   const [teamSetId, setTeamSetId] = useState('base');
   const [roundName, setRoundName] = useState('Quarterfinals');
   const [soloEventName, setSoloEventName] = useState('');
+  const [minigameEventName, setMinigameEventName] = useState('');
   const [mergedHomeIds, setMergedHomeIds] = useState<number[]>([]);
   const [mergedAwayIds, setMergedAwayIds] = useState<number[]>([]);
+  const [minigameGroups, setMinigameGroups] = useState<MinigameTeamGroup[]>([]);
+  const [groupDraftTeamIds, setGroupDraftTeamIds] = useState<number[]>([]);
+  const [groupDraftName, setGroupDraftName] = useState('');
 
   const toggleMergedTeam = (side: 'home' | 'away', teamId: number) => {
     const current = side === 'home' ? mergedHomeIds : mergedAwayIds;
@@ -508,15 +621,46 @@ function ScheduleEditor({
     (side === 'home' ? setHome : setAway)(defaultName);
   };
 
+  // Mini-games only: the raw teams from whichever daily team set is selected, so a group of
+  // 2+ of them can be combined into one side (e.g. two small teams merged for a relay).
+  const minigameTeamObjects: Team[] = useMemo(() => {
+    if (teamSetId === 'base') return unit.baseTeams;
+    return teamSets.find(ts => ts.id === teamSetId)?.teams || [];
+  }, [teamSetId, unit.baseTeams, teamSets]);
+
+  const groupedTeamIds = new Set(minigameGroups.flatMap(g => g.teamIds));
+  const groupableTeams = minigameTeamObjects.filter(t => !groupedTeamIds.has(t.id));
+
+  const toggleGroupDraftTeam = (teamId: number) => {
+    const next = groupDraftTeamIds.includes(teamId) ? groupDraftTeamIds.filter(id => id !== teamId) : [...groupDraftTeamIds, teamId];
+    setGroupDraftTeamIds(next);
+    setGroupDraftName(next.map(id => minigameTeamObjects.find(t => t.id === id)?.name).filter(Boolean).join(' + '));
+  };
+
+  const addMinigameGroup = () => {
+    if (groupDraftTeamIds.length < 2 || !groupDraftName.trim()) return;
+    setMinigameGroups(prev => [...prev, { id: `grp_${Date.now()}`, name: groupDraftName.trim(), teamIds: groupDraftTeamIds }]);
+    setGroupDraftTeamIds([]);
+    setGroupDraftName('');
+  };
+
+  const removeMinigameGroup = (groupId: string) => {
+    setMinigameGroups(prev => prev.filter(g => g.id !== groupId));
+  };
+
   const [date, setDate] = useState('');
   const [time, setTime] = useState('11:15');
   const [location, setLocation] = useState('Main Gym');
 
+  // Each class only ever meets on one cycle (e.g. "3A" is the A-Day section) - locked
+  // permanently off the class itself so scheduling a match never offers the other cycle's dates.
+  const cycle = unit.class_id.includes('A') ? 'A' : unit.class_id.includes('B') ? 'B' : null;
+
   const upcomingSchoolDays = useMemo(() => {
     return [...calendar]
-      .filter(d => d.status === 'school' || d.status === 'half-day')
+      .filter(d => (d.status === 'school' || d.status === 'half-day') && (!cycle || d.ciclo === cycle))
       .sort((a, b) => a.fecha.localeCompare(b.fecha));
-  }, [calendar]);
+  }, [calendar, cycle]);
 
   const handleEditClick = (m: Match) => {
     setEditingMatchId(m.id);
@@ -530,6 +674,8 @@ function ScheduleEditor({
       setAway(m.away_team);
     } else if (m.match_type === 'minigame') {
       setTeamSetId(m.team_set_id || 'base');
+      setMinigameEventName(m.home_team && m.home_team !== 'Mini-Games' ? m.home_team : '');
+      setMinigameGroups(m.minigameGroups || []);
    } else if (m.match_type === 'bracket') {
       setStandardTeamSetId(m.team_set_id || 'base');
       setHome(m.home_team);
@@ -552,8 +698,12 @@ function ScheduleEditor({
     setHome('');
     setAway('');
     setSoloEventName('');
+    setMinigameEventName('');
     setMergedHomeIds([]);
     setMergedAwayIds([]);
+    setMinigameGroups([]);
+    setGroupDraftTeamIds([]);
+    setGroupDraftName('');
   };
 
   const handleSave = () => {
@@ -572,11 +722,12 @@ function ScheduleEditor({
     } else if (matchType === 'minigame') {
       if (!teamSetId) return;
       const selectedSet = teamSets.find(ts => ts.id === teamSetId);
-      matchData = { 
-        ...matchData, 
-        team_set_id: teamSetId, 
-        home_team: 'Mini-Games', 
-        away_team: selectedSet ? selectedSet.name : (teamSetId === 'base' ? 'Default Unit Teams' : 'Multiple Teams') 
+      matchData = {
+        ...matchData,
+        team_set_id: teamSetId,
+        home_team: minigameEventName.trim() || 'Mini-Games & Relays',
+        away_team: selectedSet ? selectedSet.name : (teamSetId === 'base' ? 'Default Unit Teams' : 'Multiple Teams'),
+        minigameGroups: minigameGroups.length > 0 ? minigameGroups : undefined,
       };
      } else if (matchType === 'bracket') {
       if (!home || !away || !roundName) return;
@@ -604,11 +755,14 @@ function ScheduleEditor({
         home_score: null,
         away_score: null,
         completed: false,
-        ...(matchType === 'solo' ? { winner_player_ids: [] } : {}),
       });
     }
-    setDate('');
+    // Date deliberately stays put after adding - scheduling several events on the same day is
+    // the common case, and re-picking the date each time was the main friction point.
     setSoloEventName('');
+    setMinigameGroups([]);
+    setGroupDraftTeamIds([]);
+    setGroupDraftName('');
   };
 
   const isFormValid = date && (
@@ -711,13 +865,85 @@ function ScheduleEditor({
               </label>
             </>
           ) : matchType === 'minigame' ? (
-            <label className="block sm:col-span-2">
-              <span className="mb-1 block text-xs font-semibold uppercase text-indigo-500">Select Daily Team Set</span>
-              <select value={teamSetId} onChange={(e) => setTeamSetId(e.target.value)} className="w-full rounded-md border border-indigo-300 px-3 py-2 text-sm bg-indigo-50 font-semibold text-indigo-900 focus:outline-none focus:ring-1 focus:ring-indigo-500">
-                <option value="base">🏆 Default Unit Teams</option>
-                {teamSets.map((ts) => <option key={ts.id} value={ts.id}>{ts.name} ({ts.teams.length} teams)</option>)}
-              </select>
-            </label>
+            <>
+              <label className="block sm:col-span-2">
+                <span className="mb-1 block text-xs font-semibold uppercase text-indigo-500">Event Title</span>
+                <input
+                  type="text"
+                  value={minigameEventName}
+                  onChange={(e) => setMinigameEventName(e.target.value)}
+                  placeholder="e.g. Sack Race, Shuttle Relay, Tug of War"
+                  className="w-full rounded-md border border-indigo-300 bg-indigo-50 px-3 py-2 text-sm font-semibold text-indigo-900 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                />
+              </label>
+              <label className="block sm:col-span-2">
+                <span className="mb-1 block text-xs font-semibold uppercase text-indigo-500">Select Daily Team Set</span>
+                <select
+                  value={teamSetId}
+                  onChange={(e) => { setTeamSetId(e.target.value); setMinigameGroups([]); setGroupDraftTeamIds([]); setGroupDraftName(''); }}
+                  className="w-full rounded-md border border-indigo-300 px-3 py-2 text-sm bg-indigo-50 font-semibold text-indigo-900 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                >
+                  <option value="base">🏆 Default Unit Teams</option>
+                  {teamSets.map((ts) => <option key={ts.id} value={ts.id}>{ts.name} ({ts.teams.length} teams)</option>)}
+                </select>
+              </label>
+
+              <div className="block sm:col-span-2 rounded-md border border-indigo-200 bg-white p-3 space-y-2">
+                <span className="flex items-center gap-1.5 text-xs font-semibold uppercase text-indigo-500">
+                  <GitMerge className="h-3.5 w-3.5" /> Combine Teams (optional)
+                </span>
+                <p className="text-xs text-indigo-400">Merge 2+ of this event's teams into one side - a win for it credits every team in it.</p>
+
+                {minigameGroups.length > 0 && (
+                  <div className="space-y-1.5">
+                    {minigameGroups.map((g) => (
+                      <div key={g.id} className="flex items-center justify-between gap-2 rounded-md bg-indigo-50 border border-indigo-200 px-2.5 py-1.5 text-sm">
+                        <span className="font-semibold text-indigo-900">{g.name}</span>
+                        <button type="button" onClick={() => removeMinigameGroup(g.id)} className="text-indigo-400 hover:text-red-500 transition">
+                          <X className="h-4 w-4" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {groupableTeams.length >= 2 && (
+                  <div className="space-y-2 pt-1 border-t border-slate-100">
+                    <div className="flex flex-wrap gap-1.5">
+                      {groupableTeams.map((t) => (
+                        <button
+                          type="button"
+                          key={t.id}
+                          onClick={() => toggleGroupDraftTeam(t.id)}
+                          className={`rounded-full px-2.5 py-1 text-xs font-bold border transition-colors ${groupDraftTeamIds.includes(t.id) ? 'border-indigo-500 bg-indigo-500 text-white' : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-indigo-300'}`}
+                        >
+                          {t.name}
+                        </button>
+                      ))}
+                    </div>
+                    {groupDraftTeamIds.length >= 2 && (
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={groupDraftName}
+                          onChange={(e) => setGroupDraftName(e.target.value)}
+                          placeholder="Combined side name"
+                          className="flex-1 rounded-md border border-indigo-300 px-2.5 py-1.5 text-sm font-semibold text-indigo-900 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={addMinigameGroup}
+                          disabled={!groupDraftName.trim()}
+                          className="flex items-center gap-1 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          <Plus className="h-3.5 w-3.5" /> Combine
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </>
           ) : matchType === 'solo' ? (
             <label className="block sm:col-span-2">
               <span className="mb-1 block text-xs font-semibold uppercase text-purple-500">Event Name</span>
@@ -847,7 +1073,7 @@ function ScheduleEditor({
                   {m.match_type === 'minigame' ? (
                     <div className="flex items-center gap-1.5 text-indigo-700">
                       <Users className="w-4 h-4" />
-                      <span>Mini-Games / Relays <span className="text-slate-500 font-normal">({m.away_team})</span></span>
+                      <span>{m.home_team || 'Mini-Games & Relays'} <span className="text-slate-500 font-normal">({m.away_team})</span></span>
                     </div>
                   ) : m.match_type === 'solo' ? (
                     <div className="flex items-center gap-1.5 text-purple-700">
@@ -855,7 +1081,10 @@ function ScheduleEditor({
                       <span>
                         {m.home_team || 'Individual Event'}
                         <span className="text-slate-500 font-normal">
-                          {' '}— {(m.winner_player_ids?.length ?? 0) > 0 ? `${m.winner_player_ids!.length} winner(s) picked` : 'Winner pending'}
+                          {' '}— {(() => {
+                            const total = Object.values(soloWinnerCounts(m)).reduce((s, c) => s + c, 0);
+                            return total > 0 ? `${total} win${total === 1 ? '' : 's'} recorded` : 'Winner pending';
+                          })()}
                         </span>
                       </span>
                     </div>
