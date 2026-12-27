@@ -12,12 +12,16 @@ import {
 } from 'firebase/firestore';
 import { db } from './firebase';
 import { toStoredClass, hydrateClass, toPublicClass } from './classStorage';
-import type { ClassData, WorkoutLibrary, SchoolSettings, Poll, PollVoteRecord, QuartersConfig } from './types';
+import type { ClassData, DailyLogMap, WorkoutLibrary, SchoolSettings, Poll, PollVoteRecord, QuartersConfig } from './types';
 import { initialClasses } from './data';
 import { seedExercises, seedWorkouts } from './workoutSeedData';
 import { centralDb } from './firebase';
 const CLASSES_COLLECTION = 'pe_classes';
 const PUBLIC_CLASSES_COLLECTION = 'pe_public';
+/** Subcollection of each pe_classes doc holding the gradebook, one document per class day
+ *  ({ logs: { playerId: DailyLog } }). Keeps grades out of the class document, which would
+ *  otherwise outgrow Firestore's 1 MB limit over a school year. */
+const GRADEBOOK_SUBCOLLECTION = 'gradebook';
 const ADMINS_COLLECTION = 'pe_admins';
 const META_DOC = 'app_meta';
 const WORKOUT_LIBRARY_COLLECTION = 'pe_workout_library';
@@ -82,8 +86,16 @@ function rememberStored(classId: string, stored: Record<string, unknown>) {
   lastStoredFields.set(classId, Object.fromEntries(Object.entries(stored).map(([k, v]) => [k, JSON.stringify(v)])));
 }
 
-/** Live class data. Admins (source 'private') get the full pe_classes documents; everyone
- *  else gets the student-safe pe_public copies. */
+/** Last version of each gradebook day known to be in Firestore, per class, as JSON. */
+const lastStoredGradebook = new Map<string, Map<string, string>>();
+
+/** Live class data. Admins (source 'private') get the full pe_classes documents plus their
+ *  gradebook subcollections; everyone else gets the student-safe pe_public copies.
+ *
+ *  While a class document still has the old top-level `gradebook` field (written by older
+ *  versions of the app), its days win over the subcollection, so grades entered on an older
+ *  version are never hidden. Once that field is migrated away, the subcollection is the only
+ *  source. */
 export function subscribeToClasses(
   classIds: string[],
   onUpdate: (classes: ClassData[]) => void,
@@ -91,7 +103,24 @@ export function subscribeToClasses(
 ): () => void {
   const unsubscribers: (() => void)[] = [];
   const classDataMap = new Map<string, ClassData>();
+  const gradebookMap = new Map<string, Record<string, DailyLogMap>>();
   const collectionName = source === 'private' ? CLASSES_COLLECTION : PUBLIC_CLASSES_COLLECTION;
+
+  const emit = () => {
+    const out: ClassData[] = [];
+    for (const classId of classIds) {
+      const c = classDataMap.get(classId);
+      if (!c) continue;
+      if (source === 'private') {
+        const days = gradebookMap.get(classId);
+        if (!days) continue; // wait for the gradebook so a save can't start from a partial one
+        out.push({ ...c, gradebook: { ...days, ...(c.gradebook || {}) } });
+      } else {
+        out.push(c);
+      }
+    }
+    onUpdate(out);
+  };
 
   classIds.forEach((classId) => {
     const ref = doc(db, collectionName, classId);
@@ -107,23 +136,61 @@ export function subscribeToClasses(
           void setDoc(ref, stripUndefined(seed));
         }
       }
-      onUpdate(Array.from(classDataMap.values()));
+      emit();
     }, (err) => console.error(`Class subscription failed (${collectionName}/${classId}):`, err));
     unsubscribers.push(unsub);
+
+    if (source === 'private') {
+      const gbRef = collection(db, CLASSES_COLLECTION, classId, GRADEBOOK_SUBCOLLECTION);
+      const unsubGb = onSnapshot(gbRef, (snap) => {
+        const days: Record<string, DailyLogMap> = {};
+        const known = new Map<string, string>();
+        snap.forEach((d) => {
+          const logs = ((d.data() as { logs?: DailyLogMap }).logs) || {};
+          days[d.id] = logs;
+          known.set(d.id, JSON.stringify(logs));
+        });
+        gradebookMap.set(classId, days);
+        lastStoredGradebook.set(classId, known);
+        emit();
+      }, (err) => console.error(`Gradebook subscription failed (${classId}):`, err));
+      unsubscribers.push(unsubGb);
+    }
   });
 
   return () => unsubscribers.forEach((u) => u());
 }
 
-/** Saves a class (admin only): only the changed top-level fields of the private document,
- *  then the student-safe public copy. */
+/** Saves a class (admin only): the gradebook days that changed (to the gradebook
+ *  subcollection), only the changed top-level fields of the private document, then the
+ *  student-safe public copy. */
 export async function saveClass(classData: ClassData): Promise<void> {
   const ref = doc(db, CLASSES_COLLECTION, classData.id);
-  const stored = stripUndefined(toStoredClass(classData)) as Record<string, unknown>;
+  const { gradebook = {}, ...rest } = classData;
+
+  const knownDays = lastStoredGradebook.get(classData.id) || new Map<string, string>();
+  const nextKnown = new Map(knownDays);
+  const dayWrites: Promise<void>[] = [];
+  for (const [date, logs] of Object.entries(gradebook)) {
+    const cleaned = stripUndefined(logs || {});
+    const json = JSON.stringify(cleaned);
+    if (knownDays.get(date) === json) continue;
+    nextKnown.set(date, json);
+    dayWrites.push(setDoc(doc(db, CLASSES_COLLECTION, classData.id, GRADEBOOK_SUBCOLLECTION, date), { logs: cleaned }));
+  }
+  await Promise.all(dayWrites);
+  lastStoredGradebook.set(classData.id, nextKnown);
+
   const previous = lastStoredFields.get(classData.id);
+  // Keep the old top-level field in step only while it still exists, so older versions of
+  // the app (which read only that field) keep seeing every grade until it's migrated away.
+  const keepLegacyField = !!previous && 'gradebook' in previous;
+  const stored = stripUndefined(toStoredClass(
+    keepLegacyField ? classData : ({ ...rest } as ClassData),
+  )) as Record<string, unknown>;
 
   if (!previous) {
-    await setDoc(ref, stored);
+    await updateDoc(ref, stored as Record<string, never>).catch(() => setDoc(ref, stored));
   } else {
     const changed: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(stored)) {
