@@ -1,0 +1,22 @@
+rules_version = '2';
+
+// Storage rules for gym-class-hub.firebasestorage.app.
+// - Anyone can view images (exercise photos, drawings, logos, headers): the site shows them to students.
+// - Only admins (pe_admins/{uid} in Firestore) can upload, replace or delete, and only images under 5 MB.
+// - Never upload student photos: everything readable here is public.
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isAdmin() {
+      return request.auth != null
+        && firestore.exists(/databases/(default)/documents/pe_admins/$(request.auth.uid));
+    }
+
+    match /{allPaths=**} {
+      allow read: if true;
+      allow delete: if isAdmin();
+      allow create, update: if isAdmin()
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+    }
+  }
+}

@@ -18,8 +18,12 @@ This repo is **public**. Never put student names or data, keys, or grades in cod
 - Firestore REST with scope `datastore` works; `firebase-admin` works too.
 - Security rules: `project/firestore.rules`. Deployed through the Firebase Rules API (scope `firebase`):
   create a ruleset, then point release `cloud.firestore` at it. There is no `firebase.json`; Netlify doesn't deploy rules.
-- **Storage: no bucket exists yet.** `.env` names `gym-class-hub.firebasestorage.app`, but it must be turned on in the
-  Firebase console (Build > Storage > Get started) before anything can be uploaded.
+- Storage bucket: `gym-class-hub.firebasestorage.app` (US-EAST1, project is on the Blaze plan). Rules: `project/storage.rules`
+  (deployed the same way as Firestore rules, release `firebase.storage/gym-class-hub.firebasestorage.app`).
+  Upload with the service account (JSON API, `storage.googleapis.com/upload/storage/v1/b/<bucket>/o`), set
+  `metadata.firebaseStorageDownloadTokens` to a UUID and a long `cacheControl`, then save the link
+  `https://firebasestorage.googleapis.com/v0/b/<bucket>/o/<url-encoded path>?alt=media&token=<uuid>`. Links without
+  the token return 403, and that's fine. Images only, about 1200px wide WebP. Never student photos.
 
 ## Collections (gym-class-hub)
 | Collection | Docs | Who can read | Shape |
