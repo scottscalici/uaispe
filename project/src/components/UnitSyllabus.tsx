@@ -1,12 +1,15 @@
 import { ClipboardList, CalendarDays, MessageCircle, Globe2 } from 'lucide-react';
-import type { SyllabusData } from '../types';
+import type { SyllabusData, Team } from '../types';
+import { quickRulesOf, teamLogoUrl } from '../gymUtils';
 
 interface Props {
   syllabus: SyllabusData;
   unitName: string;
+  teams?: Team[];
 }
 
-export default function UnitSyllabus({ syllabus, unitName }: Props) {
+export default function UnitSyllabus({ syllabus, unitName, teams = [] }: Props) {
+  const quick = quickRulesOf(syllabus);
   const getLogoUrl = (file?: string) => file && !file.startsWith('http') ? `https://raw.githubusercontent.com/scottscalici/PE/main/teams/${unitName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')}/${file}` : file;
 
   // Pre-calculate section visibility to prevent rendering empty detail blocks
@@ -23,6 +26,27 @@ export default function UnitSyllabus({ syllabus, unitName }: Props) {
       )}
       
       <h1 className="text-center text-4xl font-black text-blue-700">{syllabus.display_name || "Unit Plan"}</h1>
+
+      {quick.length > 0 && (
+        <div className="rounded-xl bg-slate-900 p-5 text-white shadow-md">
+          <h2 className="mb-3 text-center text-sm font-black uppercase tracking-widest text-amber-300">Quick Rules</h2>
+          <ol className="space-y-2">
+            {quick.map((r, i) => (
+              <li key={i} className="flex gap-3 font-semibold">
+                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-amber-400 text-sm font-black text-slate-900">{i + 1}</span>
+                <span>{r}</span>
+              </li>
+            ))}
+          </ol>
+          {teams.length > 0 && (
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
+              {teams.map((t) => (
+                <img key={t.id} src={teamLogoUrl(unitName, t.name)} alt={t.name} title={t.name} className="h-12 object-contain" onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }} />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {hasRulesOrEquip && (
         <details className="group rounded-xl border border-slate-200 bg-white shadow-sm" open>

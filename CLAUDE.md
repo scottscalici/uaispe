@@ -28,7 +28,7 @@ This repo is **public**. Never put student names or data, keys, or grades in cod
 ## Collections (gym-class-hub)
 | Collection | Docs | Who can read | Shape |
 |---|---|---|---|
-| `pe_classes` | `3A` (A days), `3B` (B days) | admin | `id, roster[], units[], masterCalendar[], dailyTeams{date}, activeUnitId, logs, floorGrid, quarterHistory` |
+| `pe_classes` | `3A` (A days), `3B` (B days) | admin | `id, roster[], units[], masterCalendar[], dailyTeams{date}, activeUnitId, logs, floorGrid, quarterHistory, fitness?` |
 | `pe_classes/{id}/gradebook` | one per class day (`YYYY-MM-DD`) | admin | `{ logs: { playerId: { scoreType, warnings[], infractions[], excusedReasons[], bonusPoints, note } } }` |
 | `pe_public` | `3A`, `3B` | everyone | student-safe copy of `pe_classes`: roster is `{id, name, availability}` only; no grades, logs, ratings, teacher plans or `lessonPlan` |
 | `pe_workout_library` | `data` | everyone | `{ exercises: [{id, name, category[], instructions?, safetyCues?, gifUrl?}], workouts: [{id, workoutName, circuits[{circuitId, rounds, sequence[{exerciseId, duration, type: work/rest}]}], mode?: 'stations', stations?, stationDuration?}] }` |
@@ -44,6 +44,10 @@ This repo is **public**. Never put student names or data, keys, or grades in cod
 - `syllabus`: `{display_name, header_image, rules[], equipment[{name, caption}], key_terms[{term, definition}],
   unit_plan[{day, topic, skills, activity_ids[], activities[]}], activity_library[{id, name, overview, setup, equipment, rules[], stages[]}], global_connections?}`.
   `unit_plan[].activities` is a copy of the library entries named in `activity_ids`: rebuild it after editing the library.
+- `units[].awards?`: `[{id, title, emoji?, playerIds[], teamName?, note?}]` per class; shown to students (Unit Highlights).
+- `syllabus.quick_rules?`: the 3-5 starred rules for the student Quick Rules card and the projector Rule Card.
+- `fitness?` (private only; `toPublicClass` never copies it): `{tests[{id, name, unit, higherIsBetter}], sessions[{id, testId, date, scores{playerId: number}}]}`. Times are seconds.
+- Filler games live in the Open Gym unit's `activity_library`; Gym Tools → Filler Games puts one on a date by setting that day's `unitName` and `activity`.
 - Team players are stored slim (`{id, name}`); the roster is the source of truth.
 - `masterCalendar[]`: `{fecha, ciclo, dia, status, unitName, activity, note, manualOverride, lessonPlan?}`.
 - **Every class edit goes to both `pe_classes/{id}` and `pe_public/{id}`** (public: no skill/gender/grades, no `lessonPlan`).

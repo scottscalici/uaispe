@@ -1,14 +1,17 @@
 import { useMemo, useState } from 'react';
 import { Search, Calendar, MapPin, Trophy, Users, ShieldAlert, History, User } from 'lucide-react';
-import type { Unit, ScheduleData, Match } from '../types';
+import type { Unit, ScheduleData, Match, Player, UnitAward } from '../types';
+import UnitHighlights from './UnitHighlights';
 import { resolveMatchGroupId, resolveMergedSideTeams, soloWinnerCounts } from '../standings';
 
 interface Props {
   unit: Unit;
   schedule: ScheduleData;
+  awards?: UnitAward[];
+  roster?: Player[];
 }
 
-export default function PublicDashboard({ unit, schedule }: Props) {
+export default function PublicDashboard({ unit, schedule, awards = [], roster = [] }: Props) {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeRosterId, setActiveRosterId] = useState<string>('base');
 
@@ -171,7 +174,8 @@ export default function PublicDashboard({ unit, schedule }: Props) {
 
   return (
     <div className="mx-auto max-w-4xl space-y-6">
-      
+      <UnitHighlights unit={unit} schedule={schedule} awards={awards} roster={roster} />
+
       <div className="rounded-xl border-2 border-blue-500 bg-gradient-to-r from-blue-50 to-indigo-50 p-5 shadow-md">
         <h3 className="flex items-center gap-2 text-lg font-black text-blue-900 mb-2">
           <Search className="h-5 w-5 text-blue-600" /> Student Schedule & Team Lookup

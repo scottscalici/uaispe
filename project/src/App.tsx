@@ -1,7 +1,7 @@
 import { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Shield, Eye, Users, CalendarDays, LogIn, LogOut, BookOpen, LayoutDashboard,
-  ClipboardCheck, Star, ClipboardList, Grid3x3, Trophy, School, Loader2, CloudOff, Cloud, Activity, Plus, Lock, ListTodo, FileSpreadsheet, BarChart3, GraduationCap
+  ClipboardCheck, Star, ClipboardList, Grid3x3, Trophy, School, Loader2, CloudOff, Cloud, Activity, Plus, Lock, ListTodo, FileSpreadsheet, BarChart3, GraduationCap, Wrench
 } from 'lucide-react';
 import type {
   ClassData, Unit, ScheduleData, SyllabusData, SharedDayPlan, DailyLogMap, DailyLog, ScoreType,
@@ -9,6 +9,7 @@ import type {
   WorkoutLibrary, Exercise, Workout, SchoolSettings, Poll, Quarter
 } from './types';
 import { initialClasses } from './data';
+import { todayStr } from './gymUtils';
 import { seedExercises, seedWorkouts } from './workoutSeedData';
 import { emptyLog } from './grading';
 import { migrateUnitActivities, syncDayActivities } from './unitActivities';
@@ -33,8 +34,9 @@ import VotePage from './components/VotePage';
 import PollVotePage from './components/PollVotePage';
 import PollsManager from './components/PollsManager';
 import GradeExport from './components/GradeExport';
+import GymTools from './components/GymTools';
 
-type AdminView = 'teams' | 'schedule' | 'attendance' | 'roster' | 'calendar' | 'builder' | 'leaderboards' | 'polls' | 'grades';
+type AdminView = 'tools' | 'teams' | 'schedule' | 'attendance' | 'roster' | 'calendar' | 'builder' | 'leaderboards' | 'polls' | 'grades';
 type PublicView = 'syllabus' | 'dashboard' | 'leaderboards' | 'workout';
 
 const allPlayerIds = (c: ClassData): string[] => c.roster?.map((p) => p.id) || [];
@@ -171,6 +173,7 @@ export default function App() {
   const { unit, schedule, syllabus, teammatePoints } = activeUnitData || { unit: {} as Unit, schedule: {} as ScheduleData, syllabus: {} as SyllabusData, teammatePoints: {} };
 
   const activeDailyLogs = gradebook[attendanceDate] || {};
+  const todayKey = todayStr();
   const attendance = deriveAttendance(activeDailyLogs);
 
   // AUTO A/B DAY DETECTOR
@@ -899,6 +902,7 @@ export default function App() {
 
           {route === 'admin' ? (
             <nav className="flex flex-wrap gap-2">
+              <NavButton active={adminView === 'tools'} onClick={() => setAdminView('tools')} icon={<Wrench className="h-4 w-4" />}>Gym Tools</NavButton>
               <NavButton active={adminView === 'teams'} onClick={() => setAdminView('teams')} icon={<Users className="h-4 w-4" />}>Teams</NavButton>
               <NavButton active={adminView === 'schedule'} onClick={() => setAdminView('schedule')} icon={<CalendarDays className="h-4 w-4" />}>Scores</NavButton>
               <NavButton active={adminView === 'attendance'} onClick={() => setAdminView('attendance')} icon={<ClipboardCheck className="h-4 w-4" />}>Logs</NavButton>
@@ -965,7 +969,22 @@ export default function App() {
         <div className="mx-auto flex-1 w-full max-w-7xl px-4 py-6">
           {route === 'admin' ? (
             <>
-              {adminView === 'teams' ? (
+              {adminView === 'tools' ? (
+                <GymTools
+                  activeClass={activeClass}
+                  unitData={activeUnitData}
+                  attendance={deriveAttendance(gradebook[todayKey] || {})}
+                  workouts={workoutLibrary.workouts}
+                  onAddMatch={handleAddMatch}
+                  onUpdateMatch={handleUpdateMatch}
+                  onUpdateSyllabus={handleUpdateSyllabus}
+                  onUpdateUnitSyllabus={handleUpdateUnitSyllabus}
+                  onUpdateCalendarDay={(dateStr, updates) => updateClass(c => ({ ...c, masterCalendar: (c.masterCalendar || []).map(day => day.fecha === dateStr ? { ...day, ...updates } : day) }))}
+                  onUpdateAwards={(awards) => updateActiveUnit(u => ({ ...u, awards }))}
+                  onUpdateFitness={(fitness) => updateClass(c => ({ ...c, fitness }))}
+                />
+              )
+              : adminView === 'teams' ? (
                 <TeamManager
                   key={`teams-${unit.unit_id}-${attendanceDate}`}
                   unit={unit}
@@ -1101,8 +1120,8 @@ export default function App() {
                   setPublicView('dashboard');
                 }}
               />
-          ) : publicView === 'syllabus' ? <UnitSyllabus key={`syl-${unit.unit_id}`} syllabus={syllabus} unitName={unit.unit_name} />
-            : <PublicDashboard key={`pub-${unit.unit_id}`} unit={unit} schedule={schedule} />
+          ) : publicView === 'syllabus' ? <UnitSyllabus key={`syl-${unit.unit_id}`} syllabus={syllabus} unitName={unit.unit_name} teams={unit.baseTeams || []} />
+            : <PublicDashboard key={`pub-${unit.unit_id}`} unit={unit} schedule={schedule} awards={activeUnitData.awards || []} roster={roster} />
           }
         </div>
       )}

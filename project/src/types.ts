@@ -282,6 +282,9 @@ export interface SyllabusData {
   activity_library?: UnitActivity[];
   key_terms?: KeyTerm[]; 
   global_connections?: GlobalConnections;
+  /** 3-5 rules the teacher stars for the student Quick Rules card and the projector rule card.
+   *  Missing = the first few of `rules`. */
+  quick_rules?: string[];
 }
 
 export type AttendanceStatus = 'present' | 'absent' | 'late';
@@ -347,6 +350,39 @@ export interface UnitData {
   syllabus: SyllabusData;
   wins: WinMap;
   teammatePoints: TeammatePointMap;
+  /** End-of-unit awards (MVP, Best Teammate...). Per class; shown on the student dashboard. */
+  awards?: UnitAward[];
+}
+
+export interface UnitAward {
+  id: string;
+  title: string;
+  emoji?: string;
+  playerIds: string[];
+  /** Optional team award instead of (or as well as) players, e.g. Champions. */
+  teamName?: string;
+  note?: string;
+}
+
+/** Teacher-only fitness testing. Lives only in the private class doc (toPublicClass drops it). */
+export interface FitnessTest {
+  id: string;
+  name: string;
+  /** Shown after each score, e.g. laps, reps, inches. 'time' scores are stored in seconds. */
+  unit: string;
+  higherIsBetter: boolean;
+}
+
+export interface FitnessSession {
+  id: string;
+  testId: string;
+  date: string;
+  scores: Record<string, number>;
+}
+
+export interface FitnessData {
+  tests: FitnessTest[];
+  sessions: FitnessSession[];
 }
 
 export interface ClassData {
@@ -360,6 +396,7 @@ export interface ClassData {
   units: UnitData[];
   activeUnitId: string;
   masterCalendar?: CalendarDay[];
+  fitness?: FitnessData;
 }
 
 /** School-wide (not per-class) location + typical class time, used to forecast conditions for
