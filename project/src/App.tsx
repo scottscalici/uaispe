@@ -35,6 +35,7 @@ import PollVotePage from './components/PollVotePage';
 import PollsManager from './components/PollsManager';
 import GradeExport from './components/GradeExport';
 import GymTools from './components/GymTools';
+import TeamNotesCard from './components/TeamNotesCard';
 
 type AdminView = 'tools' | 'teams' | 'schedule' | 'attendance' | 'roster' | 'calendar' | 'builder' | 'leaderboards' | 'polls' | 'grades';
 type PublicView = 'syllabus' | 'dashboard' | 'leaderboards' | 'workout';
@@ -1053,7 +1054,7 @@ export default function App() {
                     )}
                   </div>
                 )
-              : adminView === 'roster' ? <RosterManager key={`roster-${activeClassId}`} roster={roster} unit={unit} floorGrid={floorGrid} classId={activeClassId} onAddPlayer={handleAddPlayer} onBulkAddPlayers={handleBulkAddPlayers} onUpdatePlayer={handleUpdatePlayer} onDeletePlayer={handleDeletePlayer} onUpdateFloorGrid={(g) => updateClass((c) => ({ ...c, floorGrid: g }))} />
+              : adminView === 'roster' ? <><TeamNotesCard key={`notes-${activeClassId}`} notes={activeClass.teamNotes} roster={roster} onSave={(teamNotes) => updateClass((c) => ({ ...c, teamNotes }))} /><RosterManager key={`roster-${activeClassId}`} roster={roster} unit={unit} floorGrid={floorGrid} classId={activeClassId} onAddPlayer={handleAddPlayer} onBulkAddPlayers={handleBulkAddPlayers} onUpdatePlayer={handleUpdatePlayer} onDeletePlayer={handleDeletePlayer} onUpdateFloorGrid={(g) => updateClass((c) => ({ ...c, floorGrid: g }))} /></>
               : adminView === 'calendar' ? (
                   <div className="space-y-4">
                     <div className="flex gap-2">

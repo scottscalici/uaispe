@@ -397,6 +397,17 @@ export interface ClassData {
   activeUnitId: string;
   masterCalendar?: CalendarDay[];
   fitness?: FitnessData;
+  /** Teacher-only notes on who works well together / apart. Private doc only (toPublicClass
+   *  never copies it). `text` is the teacher's own words; the id lists are what team-building
+   *  scripts follow. */
+  teamNotes?: TeamNotes;
+}
+
+export interface TeamNotes {
+  text: string;
+  apart?: string[][];
+  pairs?: string[][];
+  groups?: string[][];
 }
 
 /** School-wide (not per-class) location + typical class time, used to forecast conditions for

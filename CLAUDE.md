@@ -47,6 +47,7 @@ This repo is **public**. Never put student names or data, keys, or grades in cod
   `unit_plan[].activities` is a copy of the library entries named in `activity_ids`: rebuild it after editing the library.
 - `units[].awards?`: `[{id, title, emoji?, playerIds[], teamName?, note?}]` per class; shown to students (Unit Highlights).
 - `syllabus.quick_rules?`: the 3-5 starred rules for the student Quick Rules card and the projector Rule Card.
+- `teamNotes?` (private only; never copied to `pe_public`): `{text, apart[[playerId]], pairs[[playerId]], groups[[playerId]]}`. Follow these whenever you build teams (keep apart, keep pairs together, give everyone in a group at least one friend, keep juniors/seniors mostly together, balance gender and skill). Edited in the Roster tab's Team notes box.
 - `fitness?` (private only; `toPublicClass` never copies it): `{tests[{id, name, unit, higherIsBetter}], sessions[{id, testId, date, scores{playerId: number}}]}`. Times are seconds.
 - Filler games live in the Open Gym unit's `activity_library`; Gym Tools → Filler Games puts one on a date by setting that day's `unitName` and `activity`.
 - Team players are stored slim (`{id, name}`); the roster is the source of truth.
