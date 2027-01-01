@@ -473,3 +473,18 @@ export function subscribeToPollVotes(pollId: string, onUpdate: (votes: PollVoteR
 function stripUndefined(obj: unknown): unknown {
   return JSON.parse(JSON.stringify(obj));
 }
+
+/** Soundboard buttons the teacher uploaded (pe_settings/soundboard). Clips live in Storage
+ *  under sounds/. Built-in sounds are code, not stored. */
+export interface SoundboardClip { id: string; name: string; emoji?: string; color: string; url: string; path: string }
+export interface SoundboardConfig { clips: SoundboardClip[]; hiddenBuiltIns?: string[] }
+
+export function subscribeToSoundboard(onUpdate: (c: SoundboardConfig) => void): () => void {
+  return onSnapshot(doc(db, SETTINGS_COLLECTION, 'soundboard'), (snap) => {
+    onUpdate(snap.exists() ? (snap.data() as SoundboardConfig) : { clips: [] });
+  }, () => onUpdate({ clips: [] }));
+}
+
+export async function saveSoundboard(config: SoundboardConfig): Promise<void> {
+  await setDoc(doc(db, SETTINGS_COLLECTION, 'soundboard'), stripUndefined(config));
+}

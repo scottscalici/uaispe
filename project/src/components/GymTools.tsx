@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Award, BookOpen, Dices, HeartPulse, ListChecks, Printer, Timer, Tv } from 'lucide-react';
+import { Award, BookOpen, Dices, HeartPulse, ListChecks, Music, Printer, Timer, Tv } from 'lucide-react';
 import type {
   AttendanceMap, CalendarDay, ClassData, FitnessData, Match, SyllabusData, UnitAward, UnitData, Workout,
 } from '../types';
@@ -11,9 +11,10 @@ import SubPlan from './tools/SubPlan';
 import RuleCard from './tools/RuleCard';
 import Awards from './tools/Awards';
 import FitnessTracker from './tools/FitnessTracker';
+import Soundboard from './tools/Soundboard';
 import { todayStr } from '../gymUtils';
 
-export type ToolTab = 'scoreboard' | 'timers' | 'picker' | 'rules' | 'filler' | 'subplan' | 'awards' | 'fitness';
+export type ToolTab = 'scoreboard' | 'timers' | 'sounds' | 'picker' | 'rules' | 'filler' | 'subplan' | 'awards' | 'fitness';
 
 interface Props {
   activeClass: ClassData;
@@ -32,6 +33,7 @@ interface Props {
 const TABS: { id: ToolTab; label: string; Icon: typeof Tv }[] = [
   { id: 'scoreboard', label: 'Scoreboard', Icon: Tv },
   { id: 'timers', label: 'Timers', Icon: Timer },
+  { id: 'sounds', label: 'Soundboard', Icon: Music },
   { id: 'picker', label: 'Picker', Icon: Dices },
   { id: 'rules', label: 'Rule Card', Icon: BookOpen },
   { id: 'filler', label: 'Filler Games', Icon: ListChecks },
@@ -61,6 +63,8 @@ export default function GymTools(p: Props) {
         <Scoreboard key={unitData.id} unit={unitData.unit} schedule={unitData.schedule} dailyTeams={activeClass.dailyTeams || {}} onAddMatch={p.onAddMatch} onUpdateMatch={p.onUpdateMatch} />
       ) : tab === 'timers' ? (
         <Timers />
+      ) : tab === 'sounds' ? (
+        <Soundboard />
       ) : tab === 'picker' ? (
         <Picker roster={activeClass.roster} attendance={p.attendance} teams={teamsToday} unitName={unitData.unit.unit_name} />
       ) : tab === 'rules' ? (

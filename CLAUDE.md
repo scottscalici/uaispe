@@ -34,6 +34,7 @@ This repo is **public**. Never put student names or data, keys, or grades in cod
 | `pe_workout_library` | `data` | everyone | `{ exercises: [{id, name, category[], instructions?, safetyCues?, gifUrl?}], workouts: [{id, workoutName, circuits[{circuitId, rounds, sequence[{exerciseId, duration, type: work/rest}]}], mode?: 'stations', stations?, stationDuration?}] }` |
 | `pe_settings` | `school`, `quarters` | everyone | settings; `quarters: [{…}]` |
 | `pe_poll_data` | `data` | everyone | `{ polls: [] }` |
+| `pe_settings/soundboard` | one doc | everyone (admin writes) | `{ clips: [{id, name, emoji?, color, url, path}], hiddenBuiltIns?: [] }`; clip files in Storage `sounds/` (audio, under 10 MB, admin only). Built-in sounds are synthesized in `src/sounds.ts`. |
 | `pe_poll_votes`, `pe_teammate_votes` | one per vote | create-only for students | see `firestore.rules` |
 | `pe_admins` | one per admin Google uid | admin's own doc | added by hand only |
 | `locks` | one per lock | admin | locker assignments (student data) |

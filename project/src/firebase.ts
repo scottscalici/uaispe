@@ -1,6 +1,7 @@
 import { initializeApp } from 'firebase/app';
 import { getFirestore } from 'firebase/firestore';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { getStorage } from 'firebase/storage';
 
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
@@ -31,3 +32,6 @@ export const db = getFirestore(app);
 // security rules check on every write (see firestore.rules).
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+
+// Images and soundboard clips (bucket gym-class-hub.firebasestorage.app; see storage.rules).
+export const storage = getStorage(app);
